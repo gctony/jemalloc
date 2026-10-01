@@ -137,6 +137,7 @@ CTL_PROTO(opt_debug_double_free_max_scan)
 CTL_PROTO(opt_trust_madvise)
 CTL_PROTO(opt_experimental_hpa_start_huge_if_thp_always)
 CTL_PROTO(opt_experimental_hpa_enforce_hugify)
+CTL_PROTO(opt_experimental_hpa_central_dirty_max)
 CTL_PROTO(opt_experimental_hpa_sec_trim)
 CTL_PROTO(opt_confirm_conf)
 CTL_PROTO(opt_hpa)
@@ -443,6 +444,23 @@ CTL_PROTO(stats_arenas_i_pac_sec_dalloc_noflush)
 INDEX_PROTO(stats_arenas_i)
 CTL_PROTO(stats_allocated)
 CTL_PROTO(stats_active)
+CTL_PROTO(stats_hpa_central_nchunks)
+CTL_PROTO(stats_hpa_central_nspare)
+CTL_PROTO(stats_hpa_central_nactive)
+CTL_PROTO(stats_hpa_central_nfree)
+CTL_PROTO(stats_hpa_central_ndirty)
+CTL_PROTO(stats_hpa_central_ndirty_huge)
+CTL_PROTO(stats_hpa_central_ndirty_pages)
+CTL_PROTO(stats_hpa_central_nchunk_maps)
+CTL_PROTO(stats_hpa_central_nchunk_unmaps)
+CTL_PROTO(stats_hpa_central_nextracts)
+CTL_PROTO(stats_hpa_central_nreuses)
+CTL_PROTO(stats_hpa_central_nreuses_dirty)
+CTL_PROTO(stats_hpa_central_nreuses_dirty_huge)
+CTL_PROTO(stats_hpa_central_ndallocs)
+CTL_PROTO(stats_hpa_central_ndalloc_purges)
+CTL_PROTO(stats_hpa_central_ndalloc_dirty)
+CTL_PROTO(stats_hpa_central_ndirty_purges)
 CTL_PROTO(stats_background_thread_num_threads)
 CTL_PROTO(stats_background_thread_num_runs)
 CTL_PROTO(stats_background_thread_run_interval)
@@ -576,6 +594,8 @@ static const ctl_named_node_t opt_node[] = {{NAME("abort"), CTL(opt_abort)},
         CTL(opt_experimental_hpa_start_huge_if_thp_always)},
     {NAME("experimental_hpa_enforce_hugify"),
         CTL(opt_experimental_hpa_enforce_hugify)},
+    {NAME("experimental_hpa_central_dirty_max"),
+        CTL(opt_experimental_hpa_central_dirty_max)},
     {NAME("experimental_hpa_sec_trim"), CTL(opt_experimental_hpa_sec_trim)},
     {NAME("confirm_conf"), CTL(opt_confirm_conf)}, {NAME("hpa"), CTL(opt_hpa)},
     {NAME("hpa_slab_max_alloc"), CTL(opt_hpa_slab_max_alloc)},
@@ -1095,6 +1115,25 @@ static const ctl_named_node_t stats_background_thread_node[] = {
     {NAME("num_runs"), CTL(stats_background_thread_num_runs)},
     {NAME("run_interval"), CTL(stats_background_thread_run_interval)}};
 
+static const ctl_named_node_t stats_hpa_central_node[] = {
+    {NAME("nchunks"), CTL(stats_hpa_central_nchunks)},
+    {NAME("nspare"), CTL(stats_hpa_central_nspare)},
+    {NAME("nactive"), CTL(stats_hpa_central_nactive)},
+    {NAME("nfree"), CTL(stats_hpa_central_nfree)},
+    {NAME("ndirty"), CTL(stats_hpa_central_ndirty)},
+    {NAME("ndirty_huge"), CTL(stats_hpa_central_ndirty_huge)},
+    {NAME("ndirty_pages"), CTL(stats_hpa_central_ndirty_pages)},
+    {NAME("nchunk_maps"), CTL(stats_hpa_central_nchunk_maps)},
+    {NAME("nchunk_unmaps"), CTL(stats_hpa_central_nchunk_unmaps)},
+    {NAME("nextracts"), CTL(stats_hpa_central_nextracts)},
+    {NAME("nreuses"), CTL(stats_hpa_central_nreuses)},
+    {NAME("nreuses_dirty"), CTL(stats_hpa_central_nreuses_dirty)},
+    {NAME("nreuses_dirty_huge"), CTL(stats_hpa_central_nreuses_dirty_huge)},
+    {NAME("ndallocs"), CTL(stats_hpa_central_ndallocs)},
+    {NAME("ndalloc_purges"), CTL(stats_hpa_central_ndalloc_purges)},
+    {NAME("ndalloc_dirty"), CTL(stats_hpa_central_ndalloc_dirty)},
+    {NAME("ndirty_purges"), CTL(stats_hpa_central_ndirty_purges)}};
+
 #define OP(mtx) MUTEX_PROF_DATA_NODE(mutexes_##mtx)
 MUTEX_PROF_GLOBAL_MUTEXES
 #undef OP
@@ -1121,6 +1160,7 @@ static const ctl_named_node_t stats_node[] = {
     {NAME("mapped"), CTL(stats_mapped)},
     {NAME("retained"), CTL(stats_retained)},
     {NAME("pinned"), CTL(stats_pinned)},
+    {NAME("hpa_central"), CHILD(named, stats_hpa_central)},
     {NAME("background_thread"), CHILD(named, stats_background_thread)},
     {NAME("mutexes"), CHILD(named, stats_mutexes)},
     {NAME("arenas"), CHILD(indexed, stats_arenas)},
@@ -1781,6 +1821,10 @@ ctl_refresh(tsdn_t *tsdn) {
 		                          .pac_stats.retained;
 		ctl_stats->pinned = ctl_sarena->astats->astats.pa_shard_stats
 		                        .pac_stats.pinned;
+		arena_hpa_central_stats_read(tsdn, &ctl_stats->hpa_central);
+		/* Dirty pool slots are resident but belong to no arena. */
+		ctl_stats->resident += ctl_stats->hpa_central.ndirty_pages
+		    << LG_PAGE;
 
 		ctl_background_thread_stats_read(tsdn);
 
@@ -2577,6 +2621,8 @@ CTL_RO_NL_GEN(opt_experimental_hpa_start_huge_if_thp_always,
     opt_experimental_hpa_start_huge_if_thp_always, bool)
 CTL_RO_NL_GEN(opt_experimental_hpa_enforce_hugify,
     opt_experimental_hpa_enforce_hugify, bool)
+CTL_RO_NL_GEN(opt_experimental_hpa_central_dirty_max,
+    opt_experimental_hpa_central_dirty_max, size_t)
 CTL_RO_NL_GEN(opt_experimental_hpa_sec_trim,
     opt_hpa_sec_opts.experimental_trim, bool)
 CTL_RO_NL_GEN(opt_confirm_conf, opt_confirm_conf, bool)
@@ -4063,6 +4109,41 @@ CTL_RO_CGEN(config_stats, stats_resident, ctl_stats->resident, size_t)
 CTL_RO_CGEN(config_stats, stats_mapped, ctl_stats->mapped, size_t)
 CTL_RO_CGEN(config_stats, stats_retained, ctl_stats->retained, size_t)
 CTL_RO_CGEN(config_stats, stats_pinned, ctl_stats->pinned, size_t)
+
+CTL_RO_CGEN(config_stats, stats_hpa_central_nchunks,
+    ctl_stats->hpa_central.nchunks, size_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_nspare,
+    ctl_stats->hpa_central.nspare, size_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_nactive,
+    ctl_stats->hpa_central.nactive, size_t)
+CTL_RO_CGEN(
+    config_stats, stats_hpa_central_nfree, ctl_stats->hpa_central.nfree, size_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_ndirty,
+    ctl_stats->hpa_central.ndirty, size_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_ndirty_huge,
+    ctl_stats->hpa_central.ndirty_huge, size_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_ndirty_pages,
+    ctl_stats->hpa_central.ndirty_pages, size_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_nchunk_maps,
+    ctl_stats->hpa_central.nchunk_maps, uint64_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_nchunk_unmaps,
+    ctl_stats->hpa_central.nchunk_unmaps, uint64_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_nextracts,
+    ctl_stats->hpa_central.nextracts, uint64_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_nreuses,
+    ctl_stats->hpa_central.nreuses, uint64_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_nreuses_dirty,
+    ctl_stats->hpa_central.nreuses_dirty, uint64_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_nreuses_dirty_huge,
+    ctl_stats->hpa_central.nreuses_dirty_huge, uint64_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_ndallocs,
+    ctl_stats->hpa_central.ndallocs, uint64_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_ndalloc_purges,
+    ctl_stats->hpa_central.ndalloc_purges, uint64_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_ndalloc_dirty,
+    ctl_stats->hpa_central.ndalloc_dirty, uint64_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_ndirty_purges,
+    ctl_stats->hpa_central.ndirty_purges, uint64_t)
 
 CTL_RO_CGEN(config_stats, stats_background_thread_num_threads,
     ctl_stats->background_thread.num_threads, size_t)
