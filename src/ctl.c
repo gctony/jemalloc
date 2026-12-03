@@ -3196,9 +3196,10 @@ arena_i_destroy_ctl(tsd_t *tsd, const size_t *mib, size_t miblen, void *oldp,
 	}
 
 	background_thread_arena_reset_begin(tsd, arena_ind);
-	/* Merge stats after resetting and purging arena. */
+	/* Merge stats after resetting arena and releasing its dirty pages. */
 	arena_reset(tsd, arena);
 	pa_shard_flush(tsd_tsdn(tsd), &arena->pa_shard, true);
+	pa_shard_destroy_hpa(tsd_tsdn(tsd), &arena->pa_shard);
 	ctl_darena = arenas_i(MALLCTL_ARENAS_DESTROYED);
 	ctl_darena->initialized = true;
 	ctl_arena_refresh(tsd_tsdn(tsd), arena, ctl_darena, arena_ind, true);

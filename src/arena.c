@@ -675,8 +675,9 @@ arena_destroy(tsd_t *tsd, arena_t *arena) {
 	/*
 	 * No allocations have occurred since arena_reset() was called.
 	 * Furthermore, the caller (arena_i_destroy_ctl()) purged all cached
-	 * extents, so only retained extents may remain and it's safe to call
-	 * pa_shard_destroy_retained.
+	 * PAC extents and already destroyed the HPA shard (before the final
+	 * stats snapshot), so only retained extents may remain and the HPA
+	 * half of pa_shard_destroy() is a no-op second call.
 	 */
 	pa_shard_destroy(tsd_tsdn(tsd), &arena->pa_shard);
 

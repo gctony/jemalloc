@@ -162,6 +162,14 @@ void pa_shard_disable_hpa(tsdn_t *tsdn, pa_shard_t *shard);
 void pa_shard_reset(tsdn_t *tsdn, pa_shard_t *shard);
 
 /*
+ * Unmap the HPA's pageslabs.  All active extents must have been dalloc'd
+ * (every remaining pageslab must be empty of allocations); empty dirty
+ * pageslabs are expected and are unmapped here.  Idempotent, so it may
+ * precede pa_shard_destroy(), which does it too.
+ */
+void pa_shard_destroy_hpa(tsdn_t *tsdn, pa_shard_t *shard);
+
+/*
  * Destroy all the remaining retained extents.  Should only be called after
  * decaying all active, dirty, and muzzy extents to the retained state, as the
  * last step in destroying the shard.

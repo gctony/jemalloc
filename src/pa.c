@@ -159,11 +159,16 @@ pa_shard_uses_own_hpa(pa_shard_t *shard) {
 }
 
 void
-pa_shard_destroy(tsdn_t *tsdn, pa_shard_t *shard) {
-	pac_destroy(tsdn, &shard->pac);
+pa_shard_destroy_hpa(tsdn_t *tsdn, pa_shard_t *shard) {
 	if (shard->ever_used_hpa) {
 		hpa_shard_destroy(tsdn, &shard->hpa);
 	}
+}
+
+void
+pa_shard_destroy(tsdn_t *tsdn, pa_shard_t *shard) {
+	pac_destroy(tsdn, &shard->pac);
+	pa_shard_destroy_hpa(tsdn, shard);
 }
 
 edata_t *
