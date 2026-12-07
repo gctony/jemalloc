@@ -97,6 +97,35 @@ This creates:
 
 ## Usage
 
+### Collecting HPA Traces
+
+jemalloc can write the HPA input of `pa_data_preprocessor` itself.  Build it as
+usual, then run the application with the HPA on and a trace file prefix:
+
+```bash
+MALLOC_CONF="hpa:true,experimental_hpa_trace_prefix:/tmp/hpa" ./app
+```
+
+Each process appends every pageslab allocation and deallocation (the points
+where the `jemalloc:hpa_alloc` and `hpa_dalloc` USDT probes fire) to
+`/tmp/hpa.<pid>.csv`, as `shard_ind,addr,nsecs,probe,size` lines after a header
+line.  Notes:
+
+- The events sit below the SEC, so replay these traces with `-p`.
+- `shard_ind` numbers shards in the order of their first event: `hpa_shard_t.ind`
+  repeats once HPA shard sets are in use.
+- Timestamps come from `CLOCK_MONOTONIC`, read under the trace lock, so the
+  file is in time order; `pa_microbench` drives its clock from them.
+- Events are written every 1 MiB, at least once per second and at exit, so a
+  process that is killed, crashes or ends in `_exit()` loses up to a second of
+  events.  A forked child traces to a file named after its own pid.
+
+The USDT probes carry the same events.  To collect them with bpftrace instead,
+attach to the probes as named in the binary (`readelf -n` lists them; the
+private namespace prefix makes them e.g. `je_hpa_alloc`, so `*hpa_alloc`
+matches) and print a header line first, since the preprocessor skips the first
+line.
+
 ### Data Preprocessing
 
 ```bash

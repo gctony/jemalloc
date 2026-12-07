@@ -1,6 +1,7 @@
 #include "jemalloc/internal/jemalloc_preamble.h"
 
 #include "jemalloc/internal/hpa_shard_set.h"
+#include "jemalloc/internal/hpa_trace.h"
 
 #include "jemalloc/internal/arena.h"
 #include "jemalloc/internal/assert.h"
@@ -616,6 +617,8 @@ malloc_conf_init_helper(sc_data_t *sc_data,
 			    "experimental_hpa_start_huge_if_thp_always")
 			CONF_HANDLE_BOOL(opt_experimental_hpa_enforce_hugify,
 			    "experimental_hpa_enforce_hugify")
+			CONF_HANDLE_CHAR_P(opt_experimental_hpa_trace_prefix,
+			    "experimental_hpa_trace_prefix", "")
 			CONF_HANDLE_BOOL(opt_hpa_sec_opts.experimental_trim,
 			    "experimental_hpa_sec_trim")
 			CONF_HANDLE_BOOL(

@@ -3,6 +3,7 @@
 #include "jemalloc/internal/background_thread.h"
 #include "jemalloc/internal/deferral.h"
 #include "jemalloc/internal/hpa.h"
+#include "jemalloc/internal/hpa_trace.h"
 #include "jemalloc/internal/hpa_utils.h"
 #include "jemalloc/internal/jemalloc_probe.h"
 #include "jemalloc/internal/witness.h"
@@ -89,6 +90,7 @@ hpa_shard_init(tsdn_t *tsdn, hpa_shard_t *shard, hpa_central_t *central,
 	psset_init(&shard->psset);
 	shard->age_counter = 0;
 	shard->ind = ind;
+	shard->trace_ind = HPA_TRACE_IND_UNSET;
 	shard->emap = emap;
 
 	shard->opts = *opts;
@@ -673,6 +675,7 @@ hpa_try_alloc_one_offset(tsdn_t *tsdn, hpa_shard_t *shard, size_t size,
 	void *addr = hpdata_reserve_alloc_offset(ps, size, alloc_offset);
 	JE_USDT(jemalloc, hpa_alloc, 5, shard->ind, addr, size,
 	    hpdata_nactive_get(ps), hpdata_age_get(ps));
+	hpa_trace_alloc(tsdn, shard, addr, size);
 	/* pa_alloc() assigns an arena later when it reaches arena bins. */
 	edata_init(edata, EDATA_ARENA_IND_UNASSOCIATED, addr, size,
 	    /* slab */ false, SC_NSIZES,
@@ -1043,6 +1046,7 @@ hpa_dalloc_locked(tsdn_t *tsdn, hpa_shard_t *shard, edata_t *edata) {
 	hpdata_unreserve(ps, unreserve_addr, unreserve_size);
 	JE_USDT(jemalloc, hpa_dalloc, 5, shard->ind, unreserve_addr,
 	    unreserve_size, hpdata_nactive_get(ps), hpdata_age_get(ps));
+	hpa_trace_dalloc(tsdn, shard, unreserve_addr, unreserve_size);
 	hpa_update_purge_hugify_eligibility(tsdn, shard, ps);
 	psset_alloc_update_end(&shard->psset, ps, &update);
 }

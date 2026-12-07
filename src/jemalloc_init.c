@@ -4,6 +4,7 @@
 #include "jemalloc/internal/arenas_management.h"
 #include "jemalloc/internal/background_thread.h"
 #include "jemalloc/internal/background_thread_inlines.h"
+#include "jemalloc/internal/hpa_trace.h"
 #include "jemalloc/internal/jemalloc_internal_inlines_a.h"
 #include "jemalloc/internal/prof.h"
 #include "jemalloc/internal/tcache.h"
@@ -244,6 +245,9 @@ malloc_init_hard_a0_locked(void) {
 		} else {
 			opt_hpa = false;
 		}
+	}
+	if (hpa_trace_boot()) {
+		return true;
 	}
 	if (arena_boot(&sc_data, b0get(), opt_hpa)) {
 		return true;

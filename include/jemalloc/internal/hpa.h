@@ -154,6 +154,9 @@ struct hpa_shard_s {
 	/* The arena ind we're associated with. */
 	unsigned ind;
 
+	/* Our shard_ind in HPA traces; guarded by the hpa_trace mutex. */
+	unsigned trace_ind;
+
 	/*
 	 * Our emap.  This is just a cache of the emap pointer in the associated
 	 * hpa_central.
