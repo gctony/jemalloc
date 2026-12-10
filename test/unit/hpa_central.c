@@ -171,7 +171,8 @@ TEST_BEGIN(test_hpa_central_extract_eden) {
 	assert_ptr_not_null(base, "Unexpected base_new failure");
 
 	hpa_central_t central;
-	assert_false(hpa_central_init(&central, base, &hpa_test_hooks),
+	assert_false(hpa_central_init(&central, base, &hpa_test_hooks,
+	        /* use_pool */ false),
 	    "Unexpected hpa_central_init failure");
 	malloc_mutex_t shard_grow_mtx;
 	hpa_test_shard_grow_mtx_init(&shard_grow_mtx);
@@ -227,7 +228,8 @@ TEST_BEGIN(test_hpa_central_failure_paths) {
 	    &ehooks_default_extent_hooks, /* metadata_use_hooks */ true);
 	assert_ptr_not_null(base, "Unexpected base_new failure");
 	hpa_central_t central;
-	assert_false(hpa_central_init(&central, base, &hpa_test_hooks),
+	assert_false(hpa_central_init(&central, base, &hpa_test_hooks,
+	        /* use_pool */ false),
 	    "Unexpected hpa_central_init failure");
 	malloc_mutex_t shard_grow_mtx;
 	hpa_test_shard_grow_mtx_init(&shard_grow_mtx);
@@ -252,7 +254,8 @@ TEST_BEGIN(test_hpa_central_failure_paths) {
 	while (base_alloc(tsdn, base, sizeof(hpdata_t), CACHELINE) != NULL) {
 	}
 
-	assert_false(hpa_central_init(&central, base, &hpa_test_hooks),
+	assert_false(hpa_central_init(&central, base, &hpa_test_hooks,
+	        /* use_pool */ false),
 	    "Unexpected hpa_central_init failure");
 	malloc_mutex_t shard_grow_mtx2;
 	hpa_test_shard_grow_mtx_init(&shard_grow_mtx2);

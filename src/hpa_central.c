@@ -7,10 +7,11 @@
 #define HPA_EDEN_SIZE (128 * HUGEPAGE)
 
 bool
-hpa_central_init(
-    hpa_central_t *central, base_t *base, const hpa_hooks_t *hooks) {
+hpa_central_init(hpa_central_t *central, base_t *base, const hpa_hooks_t *hooks,
+    bool use_pool) {
 	/* malloc_conf processing should have filtered out these cases. */
 	assert(hpa_supported());
+	central->use_pool = use_pool;
 	bool err;
 	err = malloc_mutex_init(&central->grow_mtx, "hpa_central_grow",
 	    WITNESS_RANK_HPA_CENTRAL_GROW, malloc_mutex_rank_exclusive);

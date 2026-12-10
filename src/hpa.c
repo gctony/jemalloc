@@ -14,6 +14,7 @@ const char *const hpa_hugify_style_names[] = {"auto", "none", "eager", "lazy"};
 
 bool opt_experimental_hpa_start_huge_if_thp_always = true;
 bool opt_experimental_hpa_enforce_hugify = false;
+bool opt_experimental_hpa_central_pool = false;
 
 static inline uint8_t
 hpa_sec_shard_pick(tsdn_t *tsdn, sec_t *sec) {

@@ -67,7 +67,8 @@ real_sets_create(tsdn_t *tsdn) {
 	assert_false(edata_cache_init(&rs->edata_cache, rs->base), "");
 	assert_false(emap_init(&rs->emap, rs->base, /* zeroed */ false), "");
 	assert_false(
-	    hpa_central_init(&rs->central, rs->base, &hpa_hooks_default), "");
+	    hpa_central_init(&rs->central, rs->base, &hpa_hooks_default,
+	        /* use_pool */ false), "");
 
 	/* Set 0 is the first band, set 1 every larger size the HPA serves. */
 	hpa_shard_sets_config_t config;

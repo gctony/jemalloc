@@ -12,6 +12,12 @@
 typedef struct hpa_central_s hpa_central_t;
 struct hpa_central_s {
 	/*
+	 * When true, pageslabs come from the shared pool instead of the
+	 * private eden.  Set once at init from the
+	 * experimental_hpa_central_pool option.
+	 */
+	bool use_pool;
+	/*
 	 * Guards expansion of eden.  We separate this from the regular mutex so
 	 * that cheaper operations can still continue while we're doing the OS
 	 * call.
@@ -45,8 +51,8 @@ hpa_central_age_next(hpa_central_t *central) {
 	    &central->age_counter, 1, ATOMIC_RELAXED);
 }
 
-bool hpa_central_init(
-    hpa_central_t *central, base_t *base, const hpa_hooks_t *hooks);
+bool hpa_central_init(hpa_central_t *central, base_t *base,
+    const hpa_hooks_t *hooks, bool use_pool);
 
 hpdata_t *hpa_central_extract(tsdn_t *tsdn, hpa_central_t *central, size_t size,
     uint64_t age, bool hugify_eager, bool *oom);
