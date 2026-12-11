@@ -4,10 +4,27 @@
 #include "jemalloc/internal/jemalloc_preamble.h"
 #include "jemalloc/internal/atomic.h"
 #include "jemalloc/internal/base.h"
+#include "jemalloc/internal/fb.h"
 #include "jemalloc/internal/hpa_hooks.h"
 #include "jemalloc/internal/hpdata.h"
 #include "jemalloc/internal/mutex.h"
+#include "jemalloc/internal/ql.h"
 #include "jemalloc/internal/tsd_types.h"
+
+#if LG_HUGEPAGE > 30
+#	define LG_HPA_CHUNK LG_HUGEPAGE
+#else
+#	define LG_HPA_CHUNK 30
+#endif
+
+#if LG_HPA_CHUNK >= (1 << (LG_SIZEOF_PTR + 3))
+#	error "HPA chunk size does not fit in a pointer"
+#endif
+
+#define HPA_CHUNK_SIZE ((size_t)1 << LG_HPA_CHUNK)
+#define HPA_CHUNK_NSLOTS (ZU(1) << (LG_HPA_CHUNK - LG_HUGEPAGE))
+
+typedef struct hpa_chunk_s hpa_chunk_t;
 
 typedef struct hpa_central_s hpa_central_t;
 struct hpa_central_s {
@@ -18,20 +35,18 @@ struct hpa_central_s {
 	 */
 	bool use_pool;
 	/*
-	 * Guards expansion of eden.  We separate this from the regular mutex so
-	 * that cheaper operations can still continue while we're doing the OS
-	 * call.
-	 */
-	malloc_mutex_t grow_mtx;
-	/*
-	 * Either NULL (if empty), or some integer multiple of a
-	 * hugepage-aligned number of hugepages.  We carve them off one at a
-	 * time to satisfy new pageslab requests.
-	 *
-	 * Guarded by grow_mtx.
+	 * Eden for the non-pooled mode: either NULL (if empty), or some
+	 * integer multiple of a hugepage-aligned number of hugepages carved
+	 * off one at a time.  Guarded by grow_mtx.
 	 */
 	void  *eden;
 	size_t eden_len;
+	/* Serializes mappings, without blocking extracts from existing chunks. */
+	malloc_mutex_t grow_mtx;
+	/* Guards chunks and descriptors. */
+	malloc_mutex_t mtx;
+	ql_head(hpa_chunk_t) chunks;
+	ql_head(hpa_chunk_t) free_descs;
 	/* Source for metadata. */
 	base_t *base;
 
@@ -56,5 +71,6 @@ bool hpa_central_init(hpa_central_t *central, base_t *base,
 
 hpdata_t *hpa_central_extract(tsdn_t *tsdn, hpa_central_t *central, size_t size,
     uint64_t age, bool hugify_eager, bool *oom);
+void hpa_central_dalloc(tsdn_t *tsdn, hpa_central_t *central, hpdata_t *ps);
 
 #endif /* JEMALLOC_INTERNAL_HPA_CENTRAL_H */

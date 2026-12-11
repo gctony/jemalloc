@@ -1284,7 +1284,7 @@ hpa_shard_destroy(tsdn_t *tsdn, hpa_shard_t *shard) {
 		/* There should be no allocations anywhere. */
 		assert(hpdata_empty(ps));
 		psset_remove(&shard->psset, ps);
-		shard->central->hooks.unmap(hpdata_addr_get(ps), HUGEPAGE);
+		hpa_central_dalloc(tsdn, shard->central, ps);
 	}
 	assert(psset_ndirty(&shard->psset) == 0);
 }
