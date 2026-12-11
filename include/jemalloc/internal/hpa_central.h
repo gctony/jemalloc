@@ -43,9 +43,11 @@ struct hpa_central_s {
 	size_t eden_len;
 	/* Serializes mappings, without blocking extracts from existing chunks. */
 	malloc_mutex_t grow_mtx;
-	/* Guards chunks and descriptors. */
+	/* Guards chunks, descriptors, and the spare chunk. */
 	malloc_mutex_t mtx;
 	ql_head(hpa_chunk_t) chunks;
+	/* A fully empty chunk retained to avoid map/unmap churn. */
+	hpa_chunk_t *spare;
 	ql_head(hpa_chunk_t) free_descs;
 	/* Source for metadata. */
 	base_t *base;

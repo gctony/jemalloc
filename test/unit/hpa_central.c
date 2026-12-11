@@ -510,24 +510,26 @@ TEST_BEGIN(test_hpa_pool_reuse) {
 	expect_false(hpdata_purged_when_empty_and_huge_get(slots[8]),
 	    "Fresh slots should not inherit the purged flag");
 	unsigned maps_before = hpa_pool_test_map_calls;
+	hpa_central_dalloc(tsdn_fetch(), &central, slots[HPA_CHUNK_NSLOTS]);
+	expect_u_eq(0, hpa_pool_test_unmap_calls,
+	    "The emptied high chunk should be retained as spare");
 	for (size_t i = 0; i < HPA_CHUNK_NSLOTS; i++) {
 		hpa_central_dalloc(
 		    tsdn_fetch(), &central, i == 7 ? reused : slots[i]);
 	}
-	/* Without spare retention, emptying a chunk unmaps it right away. */
 	expect_u_eq(1, hpa_pool_test_unmap_calls,
-	    "Emptying a chunk should unmap it");
-	expect_ptr_eq((void *)first, hpa_pool_test_unmap_addrs[0],
-	    "The emptied chunk should be unmapped");
+	    "Draining the second chunk should unmap exactly one chunk");
+	expect_ptr_eq((void *)second, hpa_pool_test_unmap_addrs[0],
+	    "The higher-addressed chunk should be unmapped");
 	expect_zu_eq(HPA_CHUNK_SIZE, hpa_pool_test_unmap_sizes[0],
 	    "Unmap should cover a whole chunk");
-	hpa_central_dalloc(tsdn_fetch(), &central, slots[HPA_CHUNK_NSLOTS]);
-	expect_u_eq(2, hpa_pool_test_unmap_calls,
-	    "Emptying the second chunk should unmap it too");
-	expect_ptr_eq((void *)second, hpa_pool_test_unmap_addrs[1],
-	    "The second chunk should be unmapped");
+
+	reused = hpa_central_extract_with_lock(&central, &grow_mtx, 1000,
+	    /* hugify_eager */ false, &oom);
+	expect_ptr_eq((void *)first, hpdata_addr_get(reused),
+	    "The next extraction should reuse the lower spare");
 	expect_u_eq(maps_before, hpa_pool_test_map_calls,
-	    "No new mapping should have happened");
+	    "Reusing the spare should not map another chunk");
 	expect_u_eq(0, hpa_pool_test_purge_calls,
 	    "Clean slots should not be purged");
 	base_delete(tsdn_fetch(), base);

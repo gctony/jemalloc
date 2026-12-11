@@ -103,6 +103,7 @@ hpa_central_init(hpa_central_t *central, base_t *base, const hpa_hooks_t *hooks,
 	}
 
 	ql_new(&central->chunks);
+	central->spare = NULL;
 	ql_new(&central->free_descs);
 	central->base = base;
 	central->eden = NULL;
@@ -124,6 +125,9 @@ hpa_central_take_slot_locked(
 	}
 	fb_set(chunk->allocated, HPA_CHUNK_NSLOTS, ind);
 	chunk->nallocated++;
+	if (central->spare == chunk) {
+		central->spare = NULL;
+	}
 	return &chunk->slots[ind].hpdata;
 }
 
@@ -294,6 +298,7 @@ hpa_central_extract(tsdn_t *tsdn, hpa_central_t *central, size_t size,
 		hpa_central_slot_prepare(ps, chunk, age, hugify_eager, fresh);
 		return ps;
 	}
+	assert(central->spare == NULL);
 	chunk = hpa_central_desc_pop(central);
 	malloc_mutex_unlock(tsdn, &central->mtx);
 
@@ -390,9 +395,20 @@ hpa_central_slot_free_locked(
 		return NULL;
 	}
 	assert(fb_empty(chunk->allocated, HPA_CHUNK_NSLOTS));
-	void *victim_addr = chunk->addr;
-	ql_remove(&central->chunks, chunk, link);
-	hpa_central_desc_push(central, chunk);
+	if (central->spare == NULL) {
+		central->spare = chunk;
+		return NULL;
+	}
+	hpa_chunk_t *victim;
+	if ((uintptr_t)central->spare->addr < (uintptr_t)chunk->addr) {
+		victim = chunk;
+	} else {
+		victim = central->spare;
+		central->spare = chunk;
+	}
+	void *victim_addr = victim->addr;
+	ql_remove(&central->chunks, victim, link);
+	hpa_central_desc_push(central, victim);
 	return victim_addr;
 }
 
