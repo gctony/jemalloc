@@ -126,8 +126,8 @@ struct hpdata_s {
 	/*
 	 * Which HPA shard this pageslab belongs to, or NULL while it is held
 	 * by the hpa central and owned by nobody.  Ownership is set before
-	 * insertion into a shard's psset and remains immutable because we do
-	 * not return a pageslab back to hpa central.
+	 * insertion into a shard's psset and cleared when the pageslab is
+	 * returned to the hpa central, which may hand it to another shard.
 	 */
 	hpa_shard_t *h_shard;
 
@@ -156,9 +156,14 @@ hpdata_shard_get(const hpdata_t *hpdata) {
 static inline void
 hpdata_shard_set(hpdata_t *hpdata, hpa_shard_t *shard) {
 	assert(shard != NULL);
-	/* Pageslab ownership is immutable once set. */
+	/* Only an ownerless pageslab, just taken from hpa central. */
 	assert(hpdata->h_shard == NULL);
 	hpdata->h_shard = shard;
+}
+
+static inline void
+hpdata_shard_clear(hpdata_t *hpdata) {
+	hpdata->h_shard = NULL;
 }
 
 static inline void *

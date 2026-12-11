@@ -276,8 +276,317 @@ TEST_BEGIN(test_hpa_central_failure_paths) {
 }
 TEST_END
 
+/*
+ * Pool-mode tests below use scripted hook addresses (never touched); the
+ * eden tests above use real mappings.  The harnesses are kept separate.
+ */
+#define HPA_POOL_TEST_MAX_CALLS 16
+
+static bool hpa_pool_test_map_fail;
+static unsigned hpa_pool_test_map_calls;
+static unsigned hpa_pool_test_unmap_calls;
+static unsigned hpa_pool_test_purge_calls;
+static unsigned hpa_pool_test_hugify_calls;
+static void    *hpa_pool_test_map_results[HPA_POOL_TEST_MAX_CALLS];
+static void    *hpa_pool_test_unmap_addrs[HPA_POOL_TEST_MAX_CALLS];
+static size_t   hpa_pool_test_unmap_sizes[HPA_POOL_TEST_MAX_CALLS];
+static void    *hpa_pool_test_last_hugify;
+static size_t   hpa_pool_test_last_hugify_size;
+
+static void
+hpa_pool_test_hooks_reset(void) {
+	hpa_pool_test_map_fail = false;
+	hpa_pool_test_map_calls = 0;
+	hpa_pool_test_unmap_calls = 0;
+	hpa_pool_test_purge_calls = 0;
+	hpa_pool_test_hugify_calls = 0;
+	memset(hpa_pool_test_map_results, 0,
+	    sizeof(hpa_pool_test_map_results));
+	memset(hpa_pool_test_unmap_addrs, 0,
+	    sizeof(hpa_pool_test_unmap_addrs));
+	memset(hpa_pool_test_unmap_sizes, 0,
+	    sizeof(hpa_pool_test_unmap_sizes));
+	hpa_pool_test_last_hugify = NULL;
+	hpa_pool_test_last_hugify_size = 0;
+}
+
+static void
+hpa_pool_test_map_result(unsigned ind, uintptr_t addr) {
+	assert_u_lt(ind, HPA_POOL_TEST_MAX_CALLS,
+	    "Too many scripted map results");
+	hpa_pool_test_map_results[ind] = (void *)addr;
+}
+
+static void *
+hpa_pool_test_map(size_t size) {
+	unsigned ind = hpa_pool_test_map_calls++;
+	assert_u_lt(ind, HPA_POOL_TEST_MAX_CALLS, "Too many map calls");
+	if (hpa_pool_test_map_fail) {
+		return NULL;
+	}
+	void *ret = hpa_pool_test_map_results[ind];
+	assert_ptr_not_null(ret, "Missing scripted map result");
+	return ret;
+}
+
+static void
+hpa_pool_test_unmap(void *ptr, size_t size) {
+	unsigned ind = hpa_pool_test_unmap_calls++;
+	assert_u_lt(ind, HPA_POOL_TEST_MAX_CALLS, "Too many unmap calls");
+	hpa_pool_test_unmap_addrs[ind] = ptr;
+	hpa_pool_test_unmap_sizes[ind] = size;
+}
+
+static void
+hpa_pool_test_purge(void *ptr, size_t size) {
+	hpa_pool_test_purge_calls++;
+}
+
+static bool
+hpa_pool_test_hugify(void *ptr, size_t size, bool sync) {
+	hpa_pool_test_hugify_calls++;
+	hpa_pool_test_last_hugify = ptr;
+	hpa_pool_test_last_hugify_size = size;
+	return false;
+}
+
+static void
+hpa_pool_test_dehugify(void *ptr, size_t size) {
+}
+
+static void
+hpa_pool_test_curtime(nstime_t *r_time, bool first_reading) {
+	nstime_init(r_time, 0);
+}
+
+static uint64_t
+hpa_pool_test_ms_since(nstime_t *r_time) {
+	return 0;
+}
+
+static bool
+hpa_pool_test_vectorized_purge(void *vec, size_t vlen, size_t nbytes) {
+	return true;
+}
+
+static hpa_hooks_t hpa_pool_test_hooks = {
+	hpa_pool_test_map,
+	hpa_pool_test_unmap,
+	hpa_pool_test_purge,
+	hpa_pool_test_hugify,
+	hpa_pool_test_dehugify,
+	hpa_pool_test_curtime,
+	hpa_pool_test_ms_since,
+	hpa_pool_test_vectorized_purge
+};
+
+static base_t *
+hpa_pool_test_central_init(hpa_central_t *central, malloc_mutex_t *grow_mtx,
+    unsigned arena_ind) {
+	tsdn_t *tsdn = tsdn_fetch();
+	base_t *base = base_new(tsdn, arena_ind,
+	    &ehooks_default_extent_hooks, /* metadata_use_hooks */ true);
+	assert_ptr_not_null(base, "Unexpected base_new failure");
+	assert_false(hpa_central_init(central, base, &hpa_pool_test_hooks,
+	        /* use_pool */ true),
+	    "Unexpected hpa_central_init failure");
+	hpa_test_shard_grow_mtx_init(grow_mtx);
+	return base;
+}
+
+TEST_BEGIN(test_hpa_pool_mapping) {
+	test_skip_if(!hpa_supported() || hpa_hugepage_size_exceeds_limit());
+	hpa_pool_test_hooks_reset();
+
+	uintptr_t aligned = 4 * (uintptr_t)HPA_CHUNK_SIZE;
+	hpa_pool_test_map_result(0, aligned);
+	hpa_central_t  central;
+	malloc_mutex_t grow_mtx;
+	base_t        *base = hpa_pool_test_central_init(&central, &grow_mtx,
+	    HPA_TEST_ARENA_IND + 10);
+
+	bool      oom;
+	hpdata_t *ps0 = hpa_central_extract_with_lock(
+	    &central, &grow_mtx, 1000, /* hugify_eager */ false, &oom);
+	hpdata_t *ps1 = hpa_central_extract_with_lock(
+	    &central, &grow_mtx, 1001, /* hugify_eager */ false, &oom);
+	expect_ptr_eq((void *)aligned, hpdata_addr_get(ps0),
+	    "Aligned mapping should use slot zero");
+	expect_ptr_eq((void *)(aligned + HUGEPAGE), hpdata_addr_get(ps1),
+	    "Slots should ascend by one hugepage");
+	expect_u_eq(1, hpa_pool_test_map_calls,
+	    "Aligned mapping needs one map");
+	expect_u_eq(0, hpa_pool_test_unmap_calls,
+	    "Aligned mapping needs no trim");
+	base_delete(tsdn_fetch(), base);
+
+	hpa_pool_test_hooks_reset();
+	uintptr_t first = 8 * (uintptr_t)HPA_CHUNK_SIZE + HUGEPAGE;
+	uintptr_t over = 12 * (uintptr_t)HPA_CHUNK_SIZE + 2 * HUGEPAGE;
+	hpa_pool_test_map_result(0, first);
+	hpa_pool_test_map_result(1, over);
+	base = hpa_pool_test_central_init(&central, &grow_mtx,
+	    HPA_TEST_ARENA_IND + 11);
+	ps0 = hpa_central_extract_with_lock(
+	    &central, &grow_mtx, 1, /* hugify_eager */ false, &oom);
+	uintptr_t trimmed = 13 * (uintptr_t)HPA_CHUNK_SIZE;
+	expect_ptr_eq((void *)trimmed, hpdata_addr_get(ps0),
+	    "Misaligned mapping should be trimmed to a chunk boundary");
+	expect_u_eq(2, hpa_pool_test_map_calls,
+	    "Misaligned mapping should retry");
+	expect_u_eq(3, hpa_pool_test_unmap_calls,
+	    "Misaligned mapping should discard and trim both sides");
+	for (unsigned i = 0; i < hpa_pool_test_unmap_calls; i++) {
+		expect_zu_gt(hpa_pool_test_unmap_sizes[i], 0,
+		    "Zero-length trims must be skipped");
+	}
+	base_delete(tsdn_fetch(), base);
+}
+TEST_END
+
+TEST_BEGIN(test_hpa_pool_hugify_and_growth) {
+	test_skip_if(!hpa_supported() || hpa_hugepage_size_exceeds_limit());
+	hpa_pool_test_hooks_reset();
+	uintptr_t first = 16 * (uintptr_t)HPA_CHUNK_SIZE;
+	uintptr_t second = first + HPA_CHUNK_SIZE;
+	hpa_pool_test_map_result(0, first);
+	hpa_pool_test_map_result(1, second);
+	hpa_central_t  central;
+	malloc_mutex_t grow_mtx;
+	base_t        *base = hpa_pool_test_central_init(&central, &grow_mtx,
+	    HPA_TEST_ARENA_IND + 12);
+
+	bool oom;
+	for (size_t i = 0; i < HPA_CHUNK_NSLOTS; i++) {
+		hpdata_t *ps = hpa_central_extract_with_lock(
+		    &central, &grow_mtx, i, /* hugify_eager */ true, &oom);
+		expect_ptr_eq((void *)(first + i * HUGEPAGE),
+		    hpdata_addr_get(ps), "Unexpected slot address");
+	}
+	expect_u_eq(1, hpa_pool_test_hugify_calls,
+	    "Eager mode should hugify once per chunk");
+	expect_ptr_eq((void *)first, hpa_pool_test_last_hugify,
+	    "Hugify should cover the first chunk");
+	expect_zu_eq(HPA_CHUNK_SIZE, hpa_pool_test_last_hugify_size,
+	    "Hugify should cover a whole chunk");
+
+	hpdata_t *ps = hpa_central_extract_with_lock(&central, &grow_mtx,
+	    HPA_CHUNK_NSLOTS, /* hugify_eager */ false, &oom);
+	expect_ptr_eq((void *)second, hpdata_addr_get(ps),
+	    "An exhausted chunk should cause another mapping");
+	expect_u_eq(2, hpa_pool_test_map_calls, "Expected two chunk mappings");
+	expect_u_eq(1, hpa_pool_test_hugify_calls,
+	    "A lazy chunk should not be hugified");
+	base_delete(tsdn_fetch(), base);
+}
+TEST_END
+
+TEST_BEGIN(test_hpa_pool_reuse) {
+	test_skip_if(!hpa_supported() || hpa_hugepage_size_exceeds_limit());
+	hpa_pool_test_hooks_reset();
+	uintptr_t first = 20 * (uintptr_t)HPA_CHUNK_SIZE;
+	uintptr_t second = first + HPA_CHUNK_SIZE;
+	hpa_pool_test_map_result(0, first);
+	hpa_pool_test_map_result(1, second);
+	hpa_central_t  central;
+	malloc_mutex_t grow_mtx;
+	base_t        *base = hpa_pool_test_central_init(&central, &grow_mtx,
+	    HPA_TEST_ARENA_IND + 13);
+
+	hpdata_t *slots[HPA_CHUNK_NSLOTS + 1];
+	bool      oom;
+	for (size_t i = 0; i < HPA_CHUNK_NSLOTS + 1; i++) {
+		slots[i] = hpa_central_extract_with_lock(&central, &grow_mtx,
+		    i, /* hugify_eager */ false, &oom);
+	}
+	hpdata_purged_when_empty_and_huge_set(slots[7], true);
+	hpa_central_dalloc(tsdn_fetch(), &central, slots[7]);
+	hpdata_t *reused = hpa_central_extract_with_lock(
+	    &central, &grow_mtx, 999, /* hugify_eager */ false, &oom);
+	expect_ptr_eq(slots[7], reused,
+	    "First fit should reuse the returned slot");
+	expect_true(hpdata_purged_when_empty_and_huge_get(reused),
+	    "Reuse should preserve the purged-while-huge flag");
+	expect_false(hpdata_purged_when_empty_and_huge_get(slots[8]),
+	    "Fresh slots should not inherit the purged flag");
+	unsigned maps_before = hpa_pool_test_map_calls;
+	for (size_t i = 0; i < HPA_CHUNK_NSLOTS; i++) {
+		hpa_central_dalloc(
+		    tsdn_fetch(), &central, i == 7 ? reused : slots[i]);
+	}
+	/* Without spare retention, emptying a chunk unmaps it right away. */
+	expect_u_eq(1, hpa_pool_test_unmap_calls,
+	    "Emptying a chunk should unmap it");
+	expect_ptr_eq((void *)first, hpa_pool_test_unmap_addrs[0],
+	    "The emptied chunk should be unmapped");
+	expect_zu_eq(HPA_CHUNK_SIZE, hpa_pool_test_unmap_sizes[0],
+	    "Unmap should cover a whole chunk");
+	hpa_central_dalloc(tsdn_fetch(), &central, slots[HPA_CHUNK_NSLOTS]);
+	expect_u_eq(2, hpa_pool_test_unmap_calls,
+	    "Emptying the second chunk should unmap it too");
+	expect_ptr_eq((void *)second, hpa_pool_test_unmap_addrs[1],
+	    "The second chunk should be unmapped");
+	expect_u_eq(maps_before, hpa_pool_test_map_calls,
+	    "No new mapping should have happened");
+	expect_u_eq(0, hpa_pool_test_purge_calls,
+	    "Clean slots should not be purged");
+	base_delete(tsdn_fetch(), base);
+}
+TEST_END
+
+TEST_BEGIN(test_hpa_pool_failure_paths) {
+	test_skip_if(!hpa_supported() || hpa_hugepage_size_exceeds_limit());
+	hpa_pool_test_hooks_reset();
+
+	hpa_central_t  central;
+	malloc_mutex_t grow_mtx;
+	base_t        *base = hpa_pool_test_central_init(&central, &grow_mtx,
+	    HPA_TEST_ARENA_IND + 14);
+	hpa_pool_test_map_fail = true;
+	bool oom = false;
+	hpdata_t *ps = hpa_central_extract_with_lock(&central, &grow_mtx, 1,
+	    /* hugify_eager */ false, &oom);
+	expect_ptr_null(ps, "Map failure should not return hpdata");
+	expect_true(oom, "Map failure should report OOM");
+	expect_u_eq(1, hpa_pool_test_map_calls, "Expected one map attempt");
+
+	hpa_pool_test_map_fail = false;
+	hpa_pool_test_map_result(1, 28 * (uintptr_t)HPA_CHUNK_SIZE);
+	ps = hpa_central_extract_with_lock(&central, &grow_mtx, 2,
+	    /* hugify_eager */ false, &oom);
+	expect_ptr_not_null(ps, "Retry should reuse the descriptor");
+	expect_false(oom, "Successful retry should clear OOM");
+	base_delete(tsdn_fetch(), base);
+
+	hpa_base_hooks_reset();
+	hpa_pool_test_hooks_reset();
+	base = base_new(tsdn_fetch(), HPA_TEST_ARENA_IND + 15, &hpa_base_hooks,
+	    /* metadata_use_hooks */ true);
+	assert_ptr_not_null(base, "Unexpected base_new failure");
+	hpa_base_fail_after_new = true;
+	while (base_alloc(tsdn_fetch(), base, sizeof(hpdata_t), CACHELINE)
+	    != NULL) {
+	}
+
+	assert_false(hpa_central_init(&central, base, &hpa_pool_test_hooks,
+	        /* use_pool */ true),
+	    "Unexpected hpa_central_init failure");
+	hpa_test_shard_grow_mtx_init(&grow_mtx);
+	oom = false;
+	ps = hpa_central_extract_with_lock(&central, &grow_mtx, 3,
+	    /* hugify_eager */ false, &oom);
+	expect_ptr_null(ps, "Metadata OOM should not return hpdata");
+	expect_true(oom, "Metadata allocation failure should report OOM");
+	expect_u_eq(0, hpa_pool_test_map_calls,
+	    "Metadata OOM should happen before any mapping");
+	base_delete(tsdn_fetch(), base);
+}
+TEST_END
+
 int
 main(void) {
 	return test_no_reentrancy(test_hpa_central_extract_eden,
-	    test_hpa_central_failure_paths);
+	    test_hpa_central_failure_paths, test_hpa_pool_mapping,
+	    test_hpa_pool_hugify_and_growth, test_hpa_pool_reuse,
+	    test_hpa_pool_failure_paths);
 }
