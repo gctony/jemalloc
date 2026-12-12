@@ -26,6 +26,33 @@
 
 typedef struct hpa_chunk_s hpa_chunk_t;
 
+typedef struct hpa_central_stats_s hpa_central_stats_t;
+struct hpa_central_stats_s {
+	/* Gauges, in chunks or hugepages. */
+	size_t nchunks;
+	size_t nspare;
+	size_t nactive;
+	/* Slots held by the pool, clean or dirty. */
+	size_t nfree;
+	/* Pooled slots that still have touched pages, and those pages. */
+	size_t ndirty;
+	size_t ndirty_huge;
+	size_t ndirty_pages;
+	/* Monotonic event counters. */
+	uint64_t nchunk_maps;
+	uint64_t nchunk_unmaps;
+	/* Chunk mappings that missed alignment and needed remap-and-trim. */
+	uint64_t nchunk_align_misses;
+	uint64_t nextracts;
+	uint64_t nreuses;
+	uint64_t nreuses_dirty;
+	uint64_t nreuses_dirty_huge;
+	uint64_t ndallocs;
+	uint64_t ndalloc_purges;
+	uint64_t ndalloc_dirty;
+	uint64_t ndirty_purges;
+};
+
 typedef struct hpa_central_s hpa_central_t;
 struct hpa_central_s {
 	/*
@@ -49,6 +76,7 @@ struct hpa_central_s {
 	/* A fully empty chunk retained to avoid map/unmap churn. */
 	hpa_chunk_t *spare;
 	ql_head(hpa_chunk_t) free_descs;
+	hpa_central_stats_t stats;
 	/* Source for metadata. */
 	base_t *base;
 
@@ -74,5 +102,8 @@ bool hpa_central_init(hpa_central_t *central, base_t *base,
 hpdata_t *hpa_central_extract(tsdn_t *tsdn, hpa_central_t *central, size_t size,
     uint64_t age, bool hugify_eager, bool *oom);
 void hpa_central_dalloc(tsdn_t *tsdn, hpa_central_t *central, hpdata_t *ps);
+
+void hpa_central_stats_read(
+    tsdn_t *tsdn, hpa_central_t *central, hpa_central_stats_t *stats);
 
 #endif /* JEMALLOC_INTERNAL_HPA_CENTRAL_H */
