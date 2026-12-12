@@ -139,6 +139,24 @@ CTL_PROTO(opt_experimental_hpa_start_huge_if_thp_always)
 CTL_PROTO(opt_experimental_hpa_enforce_hugify)
 CTL_PROTO(opt_experimental_hpa_central_pool)
 CTL_PROTO(opt_experimental_hpa_sec_trim)
+CTL_PROTO(stats_hpa_central_nchunks)
+CTL_PROTO(stats_hpa_central_nspare)
+CTL_PROTO(stats_hpa_central_nactive)
+CTL_PROTO(stats_hpa_central_nfree)
+CTL_PROTO(stats_hpa_central_ndirty)
+CTL_PROTO(stats_hpa_central_ndirty_huge)
+CTL_PROTO(stats_hpa_central_ndirty_pages)
+CTL_PROTO(stats_hpa_central_nchunk_maps)
+CTL_PROTO(stats_hpa_central_nchunk_unmaps)
+CTL_PROTO(stats_hpa_central_nchunk_align_misses)
+CTL_PROTO(stats_hpa_central_nextracts)
+CTL_PROTO(stats_hpa_central_nreuses)
+CTL_PROTO(stats_hpa_central_nreuses_dirty)
+CTL_PROTO(stats_hpa_central_nreuses_dirty_huge)
+CTL_PROTO(stats_hpa_central_ndallocs)
+CTL_PROTO(stats_hpa_central_ndalloc_purges)
+CTL_PROTO(stats_hpa_central_ndalloc_dirty)
+CTL_PROTO(stats_hpa_central_ndirty_purges)
 CTL_PROTO(opt_confirm_conf)
 CTL_PROTO(opt_hpa)
 CTL_PROTO(opt_hpa_slab_max_alloc)
@@ -1093,6 +1111,26 @@ static const ctl_indexed_node_t stats_hpa_shard_sets_node[] = {
 #undef CTL_HPA_SHARD_NODE_GEN
 #undef CTL_HPA_SLABS_NODE_GEN
 
+static const ctl_named_node_t stats_hpa_central_node[] = {
+    {NAME("nchunks"), CTL(stats_hpa_central_nchunks)},
+    {NAME("nspare"), CTL(stats_hpa_central_nspare)},
+    {NAME("nactive"), CTL(stats_hpa_central_nactive)},
+    {NAME("nfree"), CTL(stats_hpa_central_nfree)},
+    {NAME("ndirty"), CTL(stats_hpa_central_ndirty)},
+    {NAME("ndirty_huge"), CTL(stats_hpa_central_ndirty_huge)},
+    {NAME("ndirty_pages"), CTL(stats_hpa_central_ndirty_pages)},
+    {NAME("nchunk_maps"), CTL(stats_hpa_central_nchunk_maps)},
+    {NAME("nchunk_unmaps"), CTL(stats_hpa_central_nchunk_unmaps)},
+    {NAME("nchunk_align_misses"), CTL(stats_hpa_central_nchunk_align_misses)},
+    {NAME("nextracts"), CTL(stats_hpa_central_nextracts)},
+    {NAME("nreuses"), CTL(stats_hpa_central_nreuses)},
+    {NAME("nreuses_dirty"), CTL(stats_hpa_central_nreuses_dirty)},
+    {NAME("nreuses_dirty_huge"), CTL(stats_hpa_central_nreuses_dirty_huge)},
+    {NAME("ndallocs"), CTL(stats_hpa_central_ndallocs)},
+    {NAME("ndalloc_purges"), CTL(stats_hpa_central_ndalloc_purges)},
+    {NAME("ndalloc_dirty"), CTL(stats_hpa_central_ndalloc_dirty)},
+    {NAME("ndirty_purges"), CTL(stats_hpa_central_ndirty_purges)}};
+
 static const ctl_named_node_t stats_background_thread_node[] = {
     {NAME("num_threads"), CTL(stats_background_thread_num_threads)},
     {NAME("num_runs"), CTL(stats_background_thread_num_runs)},
@@ -1129,6 +1167,7 @@ static const ctl_named_node_t stats_node[] = {
     {NAME("arenas"), CHILD(indexed, stats_arenas)},
     {NAME("nhpa_shard_sets"), CTL(stats_nhpa_shard_sets)},
     {NAME("hpa_shard_sets"), CHILD(indexed, stats_hpa_shard_sets)},
+    {NAME("hpa_central"), CHILD(named, stats_hpa_central)},
     {NAME("zero_reallocs"), CTL(stats_zero_reallocs)},
 };
 
@@ -1792,6 +1831,10 @@ ctl_refresh(tsdn_t *tsdn) {
 		                          .pac_stats.retained;
 		ctl_stats->pinned = ctl_sarena->astats->astats.pa_shard_stats
 		                        .pac_stats.pinned;
+		arena_hpa_central_stats_read(tsdn, &ctl_stats->hpa_central);
+		/* Dirty pool slots are resident but belong to no arena. */
+		ctl_stats->resident += ctl_stats->hpa_central.ndirty_pages
+		    << LG_PAGE;
 
 		ctl_background_thread_stats_read(tsdn);
 
@@ -4717,6 +4760,43 @@ CTL_RO_CGEN(config_stats, stats_hpa_shard_sets_i_shards_j_initialized,
     ctl_hpa_shard(mib[2], mib[4])->initialized, bool)
 CTL_HPA_GEN(hpa_shard_sets_i_shards_j,
     ctl_hpa_shard(mib[2], mib[4])->stats.hpastats, mib[7])
+
+CTL_RO_CGEN(config_stats, stats_hpa_central_nchunks,
+    ctl_stats->hpa_central.nchunks, size_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_nspare,
+    ctl_stats->hpa_central.nspare, size_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_nactive,
+    ctl_stats->hpa_central.nactive, size_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_nfree,
+    ctl_stats->hpa_central.nfree, size_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_ndirty,
+    ctl_stats->hpa_central.ndirty, size_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_ndirty_huge,
+    ctl_stats->hpa_central.ndirty_huge, size_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_ndirty_pages,
+    ctl_stats->hpa_central.ndirty_pages, size_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_nchunk_maps,
+    ctl_stats->hpa_central.nchunk_maps, uint64_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_nchunk_unmaps,
+    ctl_stats->hpa_central.nchunk_unmaps, uint64_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_nchunk_align_misses,
+    ctl_stats->hpa_central.nchunk_align_misses, uint64_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_nextracts,
+    ctl_stats->hpa_central.nextracts, uint64_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_nreuses,
+    ctl_stats->hpa_central.nreuses, uint64_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_nreuses_dirty,
+    ctl_stats->hpa_central.nreuses_dirty, uint64_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_nreuses_dirty_huge,
+    ctl_stats->hpa_central.nreuses_dirty_huge, uint64_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_ndallocs,
+    ctl_stats->hpa_central.ndallocs, uint64_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_ndalloc_purges,
+    ctl_stats->hpa_central.ndalloc_purges, uint64_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_ndalloc_dirty,
+    ctl_stats->hpa_central.ndalloc_dirty, uint64_t)
+CTL_RO_CGEN(config_stats, stats_hpa_central_ndirty_purges,
+    ctl_stats->hpa_central.ndirty_purges, uint64_t)
 #undef CTL_HPA_GEN
 #undef CTL_HPA_SLABS_GEN
 

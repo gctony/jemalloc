@@ -1774,6 +1774,11 @@ arena_boot(sc_data_t *sc_data, base_t *base, bool hpa) {
 }
 
 void
+arena_hpa_central_stats_read(tsdn_t *tsdn, hpa_central_stats_t *stats) {
+	hpa_central_stats_read(tsdn, &arena_pa_central_global.hpa, stats);
+}
+
+void
 arena_prefork0(tsdn_t *tsdn, arena_t *arena) {
 	pa_shard_prefork0(tsdn, &arena->pa_shard);
 }

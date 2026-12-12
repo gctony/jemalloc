@@ -565,11 +565,52 @@ TEST_BEGIN(test_approximate_stats_active) {
 }
 TEST_END
 
+TEST_BEGIN(test_stats_hpa_central) {
+	test_skip_if(!hpa_supported());
+
+	uint64_t epoch = 1;
+	assert_d_eq(mallctl("epoch", NULL, NULL, (void *)&epoch,
+	    sizeof(epoch)), 0, "Unexpected mallctl failure");
+
+	size_t   nactive, nfree, nchunks, nspare;
+	uint64_t nextracts, ndallocs, nchunk_maps, nchunk_unmaps;
+	size_t   sz;
+#define READ_CENTRAL_STAT(key, var) do {				\
+	sz = sizeof(var);						\
+	assert_d_eq(mallctl(key, &var, &sz, NULL, 0), 0,		\
+	    "Unexpected mallctl failure");				\
+} while (0)
+	READ_CENTRAL_STAT("stats.hpa_central.nactive", nactive);
+	READ_CENTRAL_STAT("stats.hpa_central.nfree", nfree);
+	READ_CENTRAL_STAT("stats.hpa_central.nchunks", nchunks);
+	READ_CENTRAL_STAT("stats.hpa_central.nspare", nspare);
+	READ_CENTRAL_STAT("stats.hpa_central.nextracts", nextracts);
+	READ_CENTRAL_STAT("stats.hpa_central.ndallocs", ndallocs);
+	READ_CENTRAL_STAT("stats.hpa_central.nchunk_maps", nchunk_maps);
+	READ_CENTRAL_STAT("stats.hpa_central.nchunk_unmaps", nchunk_unmaps);
+#undef READ_CENTRAL_STAT
+
+	/*
+	 * The active and free hugepages always add up to the mapped ones, and
+	 * at most one chunk is retained empty.
+	 */
+	expect_zu_eq(nactive + nfree, nchunks * HPA_CHUNK_NSLOTS,
+	    "Bad hugepage accounting");
+	expect_zu_le(nspare, 1, "Only one spare chunk is retained");
+
+	/* Every extract is a reuse or a first use, every slot is accounted. */
+	expect_u64_eq(nactive, nextracts - ndallocs, "Bad slot accounting");
+	expect_u64_eq(
+	    nchunks, nchunk_maps - nchunk_unmaps, "Bad chunk accounting");
+}
+TEST_END
+
 int
 main(void) {
 	return test_no_reentrancy(test_stats_summary, test_stats_large,
 	    test_stats_arenas_summary, test_stats_arenas_small,
 	    test_stats_arenas_large, test_stats_arenas_bins,
 	    test_stats_arenas_lextents, test_stats_tcache_bytes_small,
-	    test_stats_tcache_bytes_large, test_approximate_stats_active);
+	    test_stats_tcache_bytes_large, test_approximate_stats_active,
+	    test_stats_hpa_central);
 }
