@@ -106,4 +106,8 @@ void hpa_central_dalloc(tsdn_t *tsdn, hpa_central_t *central, hpdata_t *ps);
 void hpa_central_stats_read(
     tsdn_t *tsdn, hpa_central_t *central, hpa_central_stats_t *stats);
 
+void hpa_central_prefork(tsdn_t *tsdn, hpa_central_t *central);
+void hpa_central_postfork_parent(tsdn_t *tsdn, hpa_central_t *central);
+void hpa_central_postfork_child(tsdn_t *tsdn, hpa_central_t *central);
+
 #endif /* JEMALLOC_INTERNAL_HPA_CENTRAL_H */

@@ -93,6 +93,9 @@ _malloc_prefork(void)
 		default:
 			break;
 		}
+		if (i == 5) {
+			arena_hpa_central_prefork(tsd_tsdn(tsd));
+		}
 		for (j = 0; j < narenas; j++) {
 			if ((arena = arena_get(tsd_tsdn(tsd), j, false))
 			    != NULL) {
@@ -169,6 +172,7 @@ _malloc_postfork(void)
 		}
 	}
 	hpa_shard_sets_postfork_parent(tsd_tsdn(tsd), &hpa_shard_sets_global);
+	arena_hpa_central_postfork_parent(tsd_tsdn(tsd));
 	prof_postfork_parent(tsd_tsdn(tsd));
 	if (have_background_thread) {
 		background_thread_postfork_parent(tsd_tsdn(tsd));
@@ -201,6 +205,7 @@ jemalloc_postfork_child(void) {
 		}
 	}
 	hpa_shard_sets_postfork_child(tsd_tsdn(tsd), &hpa_shard_sets_global);
+	arena_hpa_central_postfork_child(tsd_tsdn(tsd));
 	prof_postfork_child(tsd_tsdn(tsd));
 	if (have_background_thread) {
 		background_thread_postfork_child(tsd_tsdn(tsd));

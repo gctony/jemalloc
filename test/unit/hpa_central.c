@@ -4,6 +4,7 @@
 
 #include "jemalloc/internal/hpa.h"
 #include "jemalloc/internal/hpa_central.h"
+#include "jemalloc/internal/witness.h"
 
 #define HPA_TEST_ARENA_IND 125
 #define HPA_TEST_EDEN_SIZE (128 * HUGEPAGE)
@@ -622,10 +623,63 @@ TEST_BEGIN(test_hpa_pool_failure_paths) {
 }
 TEST_END
 
+TEST_BEGIN(test_hpa_pool_fork) {
+	test_skip_if(!hpa_supported() || hpa_hugepage_size_exceeds_limit());
+	/*
+	 * Prove the prefork/postfork handlers leave the central usable.  This
+	 * deliberately does not fork(): prefork leaves both mutexes held, and
+	 * forking while holding them would run the process-global atfork
+	 * handlers (which acquire lower-rank locks) under witness.  The
+	 * witness pre/postfork calls mirror jemalloc_fork.c: postfork_child
+	 * reinitializes mutexes without popping the witness stack, so the
+	 * witness reset must accompany it.  Real cross-fork behavior of the
+	 * wiring is covered by fork smoke tests with the pool enabled.
+	 */
+	hpa_pool_test_hooks_reset();
+	uintptr_t first = 32 * (uintptr_t)HPA_CHUNK_SIZE;
+	hpa_pool_test_map_result(0, first);
+	hpa_central_t  central;
+	malloc_mutex_t grow_mtx;
+	base_t        *base = hpa_pool_test_central_init(&central, &grow_mtx,
+	    HPA_TEST_ARENA_IND + 16);
+
+	tsdn_t *tsdn = tsdn_fetch();
+	tsd_t  *tsd = tsdn_tsd(tsdn);
+	bool    oom = false;
+	hpdata_t *ps0 = hpa_central_extract_with_lock(
+	    &central, &grow_mtx, 1, /* hugify_eager */ false, &oom);
+	expect_ptr_eq((void *)first, hpdata_addr_get(ps0),
+	    "First extraction should take slot zero");
+
+	witness_prefork(tsd_witness_tsdp_get(tsd));
+	hpa_central_prefork(tsdn, &central);
+	witness_postfork_parent(tsd_witness_tsdp_get(tsd));
+	hpa_central_postfork_parent(tsdn, &central);
+	hpdata_t *ps1 = hpa_central_extract_with_lock(
+	    &central, &grow_mtx, 2, /* hugify_eager */ false, &oom);
+	expect_false(oom, "Extraction after postfork_parent should succeed");
+	expect_ptr_eq((void *)(first + HUGEPAGE), hpdata_addr_get(ps1),
+	    "Extraction after postfork_parent should take slot one");
+
+	witness_prefork(tsd_witness_tsdp_get(tsd));
+	hpa_central_prefork(tsdn, &central);
+	witness_postfork_child(tsd_witness_tsdp_get(tsd));
+	hpa_central_postfork_child(tsdn, &central);
+	bool      child_oom = false;
+	hpdata_t *ps2 = hpa_central_extract_with_lock(
+	    &central, &grow_mtx, 3, /* hugify_eager */ false, &child_oom);
+	expect_false(child_oom,
+	    "Extraction after postfork_child should succeed");
+	expect_ptr_eq((void *)(first + 2 * HUGEPAGE), hpdata_addr_get(ps2),
+	    "Extraction after postfork_child should take slot two");
+	base_delete(tsdn_fetch(), base);
+}
+TEST_END
+
 int
 main(void) {
 	return test_no_reentrancy(test_hpa_central_extract_eden,
 	    test_hpa_central_failure_paths, test_hpa_pool_mapping,
 	    test_hpa_pool_hugify_and_growth, test_hpa_pool_reuse,
-	    test_hpa_pool_failure_paths);
+	    test_hpa_pool_failure_paths, test_hpa_pool_fork);
 }

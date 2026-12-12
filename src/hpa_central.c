@@ -475,3 +475,28 @@ hpa_central_stats_read(
 	*stats = central->stats;
 	malloc_mutex_unlock(tsdn, &central->mtx);
 }
+
+/*
+ * A fork landing mid-operation (a shard return or a trim in flight) can
+ * strand slots in the child: still bitmap-allocated but on no list, pinning
+ * virtual memory without corrupting anything.  The child cannot find them
+ * and fork cannot wait for them, so this keeps the same trade-off as the
+ * baseline fork handling; only the locks are reset here.
+ */
+void
+hpa_central_prefork(tsdn_t *tsdn, hpa_central_t *central) {
+	malloc_mutex_prefork(tsdn, &central->grow_mtx);
+	malloc_mutex_prefork(tsdn, &central->mtx);
+}
+
+void
+hpa_central_postfork_parent(tsdn_t *tsdn, hpa_central_t *central) {
+	malloc_mutex_postfork_parent(tsdn, &central->mtx);
+	malloc_mutex_postfork_parent(tsdn, &central->grow_mtx);
+}
+
+void
+hpa_central_postfork_child(tsdn_t *tsdn, hpa_central_t *central) {
+	malloc_mutex_postfork_child(tsdn, &central->mtx);
+	malloc_mutex_postfork_child(tsdn, &central->grow_mtx);
+}
