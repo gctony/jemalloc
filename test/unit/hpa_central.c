@@ -380,6 +380,16 @@ static hpa_hooks_t hpa_pool_test_hooks = {
 	hpa_pool_test_vectorized_purge
 };
 
+static hpa_central_stats_t
+hpa_pool_test_stats(hpa_central_t *central) {
+	uint64_t epoch = 1;
+	assert_d_eq(mallctl("epoch", NULL, NULL, (void *)&epoch,
+	    sizeof(epoch)), 0, "Unexpected mallctl failure");
+	hpa_central_stats_t stats;
+	hpa_central_stats_read(tsdn_fetch(), central, &stats);
+	return stats;
+}
+
 static base_t *
 hpa_pool_test_central_init(hpa_central_t *central, malloc_mutex_t *grow_mtx,
     unsigned arena_ind) {
@@ -418,6 +428,9 @@ TEST_BEGIN(test_hpa_pool_mapping) {
 	    "Aligned mapping needs one map");
 	expect_u_eq(0, hpa_pool_test_unmap_calls,
 	    "Aligned mapping needs no trim");
+	hpa_central_stats_t aligned_stats = hpa_pool_test_stats(&central);
+	expect_u_eq(0, aligned_stats.nchunk_align_misses,
+	    "An aligned first mapping should not count a miss");
 	base_delete(tsdn_fetch(), base);
 
 	hpa_pool_test_hooks_reset();
@@ -436,6 +449,10 @@ TEST_BEGIN(test_hpa_pool_mapping) {
 	    "Misaligned mapping should retry");
 	expect_u_eq(3, hpa_pool_test_unmap_calls,
 	    "Misaligned mapping should discard and trim both sides");
+	hpa_central_stats_t stats = hpa_pool_test_stats(&central);
+	expect_u_eq(1, stats.nchunk_maps, "One chunk should be mapped");
+	expect_u_eq(1, stats.nchunk_align_misses,
+	    "The retry should count as an alignment miss");
 	for (unsigned i = 0; i < hpa_pool_test_unmap_calls; i++) {
 		expect_zu_gt(hpa_pool_test_unmap_sizes[i], 0,
 		    "Zero-length trims must be skipped");
@@ -477,6 +494,10 @@ TEST_BEGIN(test_hpa_pool_hugify_and_growth) {
 	expect_u_eq(2, hpa_pool_test_map_calls, "Expected two chunk mappings");
 	expect_u_eq(1, hpa_pool_test_hugify_calls,
 	    "A lazy chunk should not be hugified");
+	hpa_central_stats_t stats = hpa_pool_test_stats(&central);
+	expect_zu_eq(2, stats.nchunks, "Two chunks should be mapped");
+	expect_zu_eq(
+	    HPA_CHUNK_NSLOTS + 1, stats.nactive, "All slots should be active");
 	base_delete(tsdn_fetch(), base);
 }
 TEST_END
@@ -513,6 +534,8 @@ TEST_BEGIN(test_hpa_pool_reuse) {
 	hpa_central_dalloc(tsdn_fetch(), &central, slots[HPA_CHUNK_NSLOTS]);
 	expect_u_eq(0, hpa_pool_test_unmap_calls,
 	    "The emptied high chunk should be retained as spare");
+	hpa_central_stats_t stats = hpa_pool_test_stats(&central);
+	expect_zu_eq(1, stats.nspare, "The high chunk should be spare");
 	for (size_t i = 0; i < HPA_CHUNK_NSLOTS; i++) {
 		hpa_central_dalloc(
 		    tsdn_fetch(), &central, i == 7 ? reused : slots[i]);
@@ -523,6 +546,10 @@ TEST_BEGIN(test_hpa_pool_reuse) {
 	    "The higher-addressed chunk should be unmapped");
 	expect_zu_eq(HPA_CHUNK_SIZE, hpa_pool_test_unmap_sizes[0],
 	    "Unmap should cover a whole chunk");
+	stats = hpa_pool_test_stats(&central);
+	expect_zu_eq(1, stats.nchunks, "Only the lower chunk should remain");
+	expect_zu_eq(1, stats.nspare, "The lower chunk should be spare");
+	expect_u_eq(1, stats.nchunk_unmaps, "Exactly one chunk was unmapped");
 
 	reused = hpa_central_extract_with_lock(&central, &grow_mtx, 1000,
 	    /* hugify_eager */ false, &oom);
@@ -530,6 +557,8 @@ TEST_BEGIN(test_hpa_pool_reuse) {
 	    "The next extraction should reuse the lower spare");
 	expect_u_eq(maps_before, hpa_pool_test_map_calls,
 	    "Reusing the spare should not map another chunk");
+	stats = hpa_pool_test_stats(&central);
+	expect_u_eq(2, stats.nreuses, "Both extractions should count");
 	expect_u_eq(0, hpa_pool_test_purge_calls,
 	    "Clean slots should not be purged");
 	base_delete(tsdn_fetch(), base);
