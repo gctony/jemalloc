@@ -526,6 +526,36 @@ stats_gather_global(stats_global_t *g) {
 	CTL_GET("stats.retained", &g->retained, size_t);
 	CTL_GET("stats.pinned", &g->pinned, size_t);
 	CTL_GET("stats.zero_reallocs", &g->zero_reallocs, size_t);
+	CTL_GET("stats.hpa_central.nchunks", &g->hpa_central.nchunks, size_t);
+	CTL_GET("stats.hpa_central.nspare", &g->hpa_central.nspare, size_t);
+	CTL_GET("stats.hpa_central.nactive", &g->hpa_central.nactive, size_t);
+	CTL_GET("stats.hpa_central.nfree", &g->hpa_central.nfree, size_t);
+	CTL_GET("stats.hpa_central.ndirty", &g->hpa_central.ndirty, size_t);
+	CTL_GET("stats.hpa_central.ndirty_huge", &g->hpa_central.ndirty_huge,
+	    size_t);
+	CTL_GET("stats.hpa_central.ndirty_pages", &g->hpa_central.ndirty_pages,
+	    size_t);
+	CTL_GET("stats.hpa_central.nchunk_maps", &g->hpa_central.nchunk_maps,
+	    uint64_t);
+	CTL_GET("stats.hpa_central.nchunk_unmaps",
+	    &g->hpa_central.nchunk_unmaps, uint64_t);
+	CTL_GET("stats.hpa_central.nchunk_align_misses",
+	    &g->hpa_central.nchunk_align_misses, uint64_t);
+	CTL_GET(
+	    "stats.hpa_central.nextracts", &g->hpa_central.nextracts, uint64_t);
+	CTL_GET("stats.hpa_central.nreuses", &g->hpa_central.nreuses, uint64_t);
+	CTL_GET("stats.hpa_central.nreuses_dirty",
+	    &g->hpa_central.nreuses_dirty, uint64_t);
+	CTL_GET("stats.hpa_central.nreuses_dirty_huge",
+	    &g->hpa_central.nreuses_dirty_huge, uint64_t);
+	CTL_GET(
+	    "stats.hpa_central.ndallocs", &g->hpa_central.ndallocs, uint64_t);
+	CTL_GET("stats.hpa_central.ndalloc_purges",
+	    &g->hpa_central.ndalloc_purges, uint64_t);
+	CTL_GET("stats.hpa_central.ndalloc_dirty",
+	    &g->hpa_central.ndalloc_dirty, uint64_t);
+	CTL_GET("stats.hpa_central.ndirty_purges",
+	    &g->hpa_central.ndirty_purges, uint64_t);
 
 	if (have_background_thread) {
 		CTL_GET("stats.background_thread.num_threads",
@@ -2719,7 +2749,7 @@ stats_general_print(emitter_t *emitter, bool omit_size_class_meta) {
 }
 
 static void
-stats_emit_global(emitter_t *emitter, const stats_global_t *g) {
+stats_emit_global(emitter_t *emitter, const stats_global_t *g, bool hpa) {
 	/* Generic global stats. */
 	emitter_json_kv(emitter, "allocated", emitter_type_size, &g->allocated);
 	emitter_json_kv(emitter, "active", emitter_type_size, &g->active);
@@ -2744,6 +2774,43 @@ stats_emit_global(emitter_t *emitter, const stats_global_t *g) {
 	    g->allocated, g->active, g->metadata, g->metadata_thp,
 	    g->metadata_edata, g->metadata_rtree, g->resident, g->mapped,
 	    g->retained, g->pinned);
+
+	if (hpa && opt_hpa) {
+		emitter_json_object_kv_begin(emitter, "hpa_central");
+		emitter_json_kv(emitter, "npageslabs",
+		    emitter_type_size, &g->hpa_central.nactive);
+		emitter_json_kv(emitter, "nactive", emitter_type_size,
+		    &g->hpa_central.nactive);
+		emitter_json_kv(emitter, "nfree", emitter_type_size,
+		    &g->hpa_central.nfree);
+		emitter_json_kv(emitter, "ndirty", emitter_type_size,
+		    &g->hpa_central.ndirty);
+		emitter_json_kv(emitter, "ndirty_huge", emitter_type_size,
+		    &g->hpa_central.ndirty_huge);
+		emitter_json_kv(emitter, "ndirty_pages", emitter_type_size,
+		    &g->hpa_central.ndirty_pages);
+		emitter_json_object_end(emitter); /* Close "hpa_central". */
+
+		const hpa_central_stats_t *h = &g->hpa_central;
+		emitter_table_printf(emitter,
+		    "HPA central: chunks: %zu (spare %zu), "
+		    "hugepages active %zu, free %zu "
+		    "(dirty %zu, huge %zu, %zu pages), "
+		    "maps/unmaps: %" FMTu64 "/%" FMTu64 " "
+		    "(align misses %" FMTu64 "), "
+		    "extracts: %" FMTu64 " "
+		    "(reused %" FMTu64 ", dirty %" FMTu64 ", "
+		    "dirty huge %" FMTu64 "), "
+		    "returns: %" FMTu64 " "
+		    "(purged %" FMTu64 ", kept dirty %" FMTu64 "), "
+		    "dirty purges: %" FMTu64 "\n",
+		    h->nchunks, h->nspare, h->nactive, h->nfree, h->ndirty,
+		    h->ndirty_huge, h->ndirty_pages, h->nchunk_maps,
+		    h->nchunk_unmaps, h->nchunk_align_misses, h->nextracts,
+		    h->nreuses,
+		    h->nreuses_dirty, h->nreuses_dirty_huge, h->ndallocs,
+		    h->ndalloc_purges, h->ndalloc_dirty, h->ndirty_purges);
+	}
 
 	/* Strange behaviors */
 	emitter_table_printf(emitter,
@@ -2802,7 +2869,7 @@ stats_print_globals(emitter_t *emitter, bool mutex, bool hpa) {
 	stats_gather_global(&g);
 
 	emitter_json_object_kv_begin(emitter, "stats");
-	stats_emit_global(emitter, &g);
+	stats_emit_global(emitter, &g, hpa);
 	if (config_prof) {
 		size_t nmissed;
 		CTL_GET("experimental.prof_nmissed", &nmissed, size_t);

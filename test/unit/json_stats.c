@@ -849,7 +849,8 @@ TEST_BEGIN(test_json_stats_global_and_arena) {
 	    "mapped", "retained", "pinned", "zero_reallocs",
 	    "background_thread", "mutexes", "hpa_shard_sets"};
 	expect_zu_eq(json_object_size(stats),
-	    ARRAY_COUNT(stats_keys) + (config_prof ? 2 : 0),
+	    ARRAY_COUNT(stats_keys) + (config_prof ? 2 : 0)
+	    + (opt_hpa ? 1 : 0),
 	    "Unexpected stats key count");
 	expect_json_object_has_keys(
 	    stats, stats_keys, ARRAY_COUNT(stats_keys), "stats");
@@ -1145,6 +1146,35 @@ TEST_BEGIN(test_json_stats_hpa) {
 	malloc_snprintf(arena_prefix, sizeof(arena_prefix), "stats.arenas.%u",
 	    MALLCTL_ARENAS_ALL);
 	expect_hpa_shard_object(hpa, arena_prefix);
+
+	/*
+	 * The JSON hpa_central object carries the same gauges as the
+	 * stats.hpa_central.* mallctls (npageslabs mirrors nactive).
+	 */
+	static const ctl_field_t hpa_central_fields[] = {
+	    {"npageslabs", "nactive", ctl_field_size},
+	    {"nactive", "nactive", ctl_field_size},
+	    {"nfree", "nfree", ctl_field_size},
+	    {"ndirty", "ndirty", ctl_field_size},
+	    {"ndirty_huge", "ndirty_huge", ctl_field_size},
+	    {"ndirty_pages", "ndirty_pages", ctl_field_size},
+	};
+	json_fragment_t hpa_central_json;
+	bool missing = json_object_member(
+	    stats, "hpa_central", &hpa_central_json);
+	if (opt_hpa) {
+		expect_false(missing,
+		    "global stats are missing hpa_central");
+		if (!missing) {
+			expect_json_ctl_fields(hpa_central_json,
+			    "stats.hpa_central", hpa_central_fields,
+			    sizeof(hpa_central_fields)
+				/ sizeof(ctl_field_t));
+		}
+	} else {
+		expect_true(missing,
+		    "hpa_central should be absent with the HPA off");
+	}
 
 	stats_buf_fini(&sbuf);
 }
