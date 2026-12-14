@@ -70,12 +70,18 @@ struct hpa_central_s {
 	size_t eden_len;
 	/* Serializes mappings, without blocking extracts from existing chunks. */
 	malloc_mutex_t grow_mtx;
-	/* Guards chunks, descriptors, and the spare chunk. */
+	/* Guards chunks, descriptors, the spare chunk, dirty lists, and stats. */
 	malloc_mutex_t mtx;
 	ql_head(hpa_chunk_t) chunks;
-	/* A fully empty chunk retained to avoid map/unmap churn. */
 	hpa_chunk_t *spare;
 	ql_head(hpa_chunk_t) free_descs;
+	/*
+	 * Empty slots returned without being purged, most recently returned
+	 * first.  Zero dirty_max disables them.
+	 */
+	hpdata_empty_list_t dirty_huge;
+	hpdata_empty_list_t dirty_nonhuge;
+	size_t              dirty_max;
 	hpa_central_stats_t stats;
 	/* Source for metadata. */
 	base_t *base;
@@ -97,7 +103,7 @@ hpa_central_age_next(hpa_central_t *central) {
 }
 
 bool hpa_central_init(hpa_central_t *central, base_t *base,
-    const hpa_hooks_t *hooks, bool use_pool);
+    const hpa_hooks_t *hooks, size_t dirty_max, bool use_pool);
 
 hpdata_t *hpa_central_extract(tsdn_t *tsdn, hpa_central_t *central, size_t size,
     uint64_t age, bool hugify_eager, bool *oom);

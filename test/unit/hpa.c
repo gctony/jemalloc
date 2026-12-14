@@ -106,7 +106,7 @@ create_test_data_with_sec(const hpa_hooks_t *hooks, hpa_shard_opts_t *opts,
 	assert_false(err, "");
 
 	err = hpa_central_init(&test_data->central, test_data->base, hooks,
-	    /* use_pool */ false);
+	    /* dirty_max */ 0, /* use_pool */ false);
 	assert_false(err, "");
 	tsdn_t *tsdn = tsd_tsdn(tsd_fetch());
 	err = hpa_shard_init(tsdn, &test_data->shard, &test_data->central,

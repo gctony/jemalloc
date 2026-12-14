@@ -138,6 +138,7 @@ CTL_PROTO(opt_trust_madvise)
 CTL_PROTO(opt_experimental_hpa_start_huge_if_thp_always)
 CTL_PROTO(opt_experimental_hpa_enforce_hugify)
 CTL_PROTO(opt_experimental_hpa_central_pool)
+CTL_PROTO(opt_experimental_hpa_central_dirty_max)
 CTL_PROTO(opt_experimental_hpa_sec_trim)
 CTL_PROTO(stats_hpa_central_nchunks)
 CTL_PROTO(stats_hpa_central_nspare)
@@ -598,6 +599,8 @@ static const ctl_named_node_t opt_node[] = {{NAME("abort"), CTL(opt_abort)},
         CTL(opt_experimental_hpa_enforce_hugify)},
     {NAME("experimental_hpa_central_pool"),
         CTL(opt_experimental_hpa_central_pool)},
+    {NAME("experimental_hpa_central_dirty_max"),
+        CTL(opt_experimental_hpa_central_dirty_max)},
     {NAME("experimental_hpa_sec_trim"), CTL(opt_experimental_hpa_sec_trim)},
     {NAME("confirm_conf"), CTL(opt_confirm_conf)}, {NAME("hpa"), CTL(opt_hpa)},
     {NAME("hpa_slab_max_alloc"), CTL(opt_hpa_slab_max_alloc)},
@@ -2635,6 +2638,8 @@ CTL_RO_NL_GEN(opt_experimental_hpa_enforce_hugify,
     opt_experimental_hpa_enforce_hugify, bool)
 CTL_RO_NL_GEN(opt_experimental_hpa_central_pool,
     opt_experimental_hpa_central_pool, bool)
+CTL_RO_NL_GEN(opt_experimental_hpa_central_dirty_max,
+    opt_experimental_hpa_central_dirty_max, size_t)
 CTL_RO_NL_GEN(opt_experimental_hpa_sec_trim,
     opt_hpa_sec_opts.experimental_trim, bool)
 CTL_RO_NL_GEN(opt_confirm_conf, opt_confirm_conf, bool)

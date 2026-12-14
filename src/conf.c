@@ -402,13 +402,19 @@ validate_hpa_settings(void) {
 	if (!hpa_supported() || !opt_hpa) {
 		return;
 	}
+	if (opt_experimental_hpa_central_dirty_max > 0
+	    && !opt_experimental_hpa_central_pool) {
+		had_conf_error = true;
+		malloc_printf("<jemalloc>: experimental_hpa_central_dirty_max "
+		    "requires experimental_hpa_central_pool to be enabled.\n");
+	}
 #ifndef JEMALLOC_HAVE_MADVISE_COLLAPSE
 	if (opt_hpa_opts.hugify_sync) {
 		had_conf_error = true;
 		malloc_printf(
 		    "<jemalloc>: hpa_hugify_sync config option is enabled, "
 		    "but MADV_COLLAPSE support was not detected at build "
-		    "time.");
+		    "time.\n");
 	}
 #endif
 }
@@ -618,6 +624,10 @@ malloc_conf_init_helper(sc_data_t *sc_data,
 			    "experimental_hpa_enforce_hugify")
 			CONF_HANDLE_BOOL(opt_experimental_hpa_central_pool,
 			    "experimental_hpa_central_pool")
+			CONF_HANDLE_SIZE_T(
+			    opt_experimental_hpa_central_dirty_max,
+			    "experimental_hpa_central_dirty_max", 0, SIZE_T_MAX,
+			    CONF_DONT_CHECK_MIN, CONF_DONT_CHECK_MAX, false)
 			CONF_HANDLE_BOOL(opt_hpa_sec_opts.experimental_trim,
 			    "experimental_hpa_sec_trim")
 			CONF_HANDLE_BOOL(

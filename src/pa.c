@@ -25,6 +25,7 @@ pa_central_init(pa_central_t *central, base_t *base, bool hpa,
 	bool err;
 	if (hpa) {
 		err = hpa_central_init(&central->hpa, base, hpa_hooks,
+		    opt_experimental_hpa_central_dirty_max,
 		    opt_experimental_hpa_central_pool);
 		if (err) {
 			return true;

@@ -89,7 +89,7 @@ hpa_central_map(hpa_central_t *central, bool *r_misaligned) {
 
 bool
 hpa_central_init(hpa_central_t *central, base_t *base, const hpa_hooks_t *hooks,
-    bool use_pool) {
+    size_t dirty_max, bool use_pool) {
 	/* malloc_conf processing should have filtered out these cases. */
 	assert(hpa_supported());
 	central->use_pool = use_pool;
@@ -107,6 +107,9 @@ hpa_central_init(hpa_central_t *central, base_t *base, const hpa_hooks_t *hooks,
 	ql_new(&central->chunks);
 	central->spare = NULL;
 	ql_new(&central->free_descs);
+	hpdata_empty_list_init(&central->dirty_huge);
+	hpdata_empty_list_init(&central->dirty_nonhuge);
+	central->dirty_max = dirty_max;
 	memset(&central->stats, 0, sizeof(central->stats));
 	central->base = base;
 	central->eden = NULL;
