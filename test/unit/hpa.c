@@ -22,6 +22,15 @@ struct test_data_s {
 	emap_t emap;
 };
 
+typedef struct shared_test_data_s shared_test_data_t;
+struct shared_test_data_s {
+	hpa_shard_t   shards[2];
+	hpa_central_t central;
+	base_t       *base;
+	edata_cache_t shard_edata_caches[2];
+	emap_t        emap;
+};
+
 static hpa_shard_opts_t test_hpa_shard_opts_default = {
     /* slab_max_alloc */
     ALLOC_MAX,
@@ -370,6 +379,48 @@ defer_test_curtime(nstime_t *r_time, bool first_reading) {
 static uint64_t
 defer_test_ms_since(nstime_t *past_time) {
 	return (nstime_ns(&defer_curtime) - nstime_ns(past_time)) / 1000 / 1000;
+}
+
+static shared_test_data_t *
+create_test_data_shared(
+    const hpa_hooks_t *hooks, hpa_shard_opts_t *opts, size_t dirty_max) {
+	shared_test_data_t *test_data = malloc(sizeof(*test_data));
+	assert_ptr_not_null(test_data, "Unexpected malloc failure");
+	test_data->base = base_new(TSDN_NULL, SHARD_IND,
+	    &ehooks_default_extent_hooks, /* metadata_use_hooks */ true);
+	assert_ptr_not_null(test_data->base, "Unexpected base_new failure");
+	assert_false(emap_init(&test_data->emap, test_data->base,
+	                 /* zeroed */ false),
+	    "Unexpected emap_init failure");
+	assert_false(hpa_central_init(&test_data->central, test_data->base,
+	                 hooks, dirty_max, /* use_pool */ true),
+	    "Unexpected hpa_central_init failure");
+
+	sec_opts_t sec_opts = {0};
+	sec_opts.nshards = 0;
+	tsdn_t *tsdn = tsd_tsdn(tsd_fetch());
+	for (unsigned i = 0; i < 2; i++) {
+		assert_false(edata_cache_init(&test_data->shard_edata_caches[i],
+		                 test_data->base),
+		    "Unexpected edata_cache_init failure");
+		assert_false(
+		    hpa_shard_init(tsdn, &test_data->shards[i],
+		        &test_data->central, &test_data->emap, test_data->base,
+		        &test_data->shard_edata_caches[i], SHARD_IND + i, opts,
+		        &sec_opts),
+		    "Unexpected hpa_shard_init failure");
+	}
+	return test_data;
+}
+
+static void
+destroy_test_data_shared(shared_test_data_t *test_data) {
+	tsdn_t *tsdn = tsd_tsdn(tsd_fetch());
+	hpa_shard_destroy(tsdn, &test_data->shards[1]);
+	hpa_shard_destroy(tsdn, &test_data->shards[0]);
+	base_delete(TSDN_NULL, test_data->base);
+	rtree_ctx_data_init(tsd_rtree_ctx(tsd_fetch()));
+	free(test_data);
 }
 
 TEST_BEGIN(test_sec_trim_disabled) {
@@ -1910,6 +1961,186 @@ TEST_BEGIN(test_expand_blocked_by_sec) {
 }
 TEST_END
 
+TEST_BEGIN(test_return_cross_shard) {
+	test_skip_if(!hpa_supported() || !config_stats);
+
+	hpa_hooks_t hooks;
+	hooks.map = &defer_test_map;
+	hooks.unmap = &defer_test_unmap;
+	hooks.purge = &defer_test_purge;
+	hooks.hugify = &defer_test_hugify;
+	hooks.dehugify = &defer_test_dehugify;
+	hooks.curtime = &defer_test_curtime;
+	hooks.ms_since = &defer_test_ms_since;
+	hooks.vectorized_purge = &defer_vectorized_purge;
+
+	hpa_shard_opts_t opts = test_hpa_shard_opts_aggressive();
+	opts.deferral_allowed = true;
+	opts.min_purge_interval_ms = 0;
+	opts.purge_threshold = PAGE;
+	opts.hugify_style = hpa_hugify_style_lazy;
+	shared_test_data_t *test_data = create_test_data_shared(
+	    &hooks, &opts, /* dirty_max */ 0);
+	tsdn_t             *tsdn = tsd_tsdn(tsd_fetch());
+	bool                deferred_work_generated = false;
+	nstime_init(&defer_curtime, 10 * 1000 * 1000);
+
+	edata_t *a = hpa_alloc(tsdn, &test_data->shards[0], HUGEPAGE, PAGE,
+	    false, false, false, &deferred_work_generated);
+	assert_ptr_not_null(a, "Unexpected shard A allocation failure");
+	void *addr = edata_addr_get(a);
+	hpa_dalloc(tsdn, &test_data->shards[0], a, &deferred_work_generated);
+	hpa_shard_do_deferred_work(tsdn, &test_data->shards[0]);
+	expect_zu_eq(0, test_data->shards[0].psset.stats.merged.npageslabs,
+	    "Shard A should return its clean empty pageslab");
+	hpa_central_stats_t stats;
+	hpa_central_stats_read(tsdn, &test_data->central, &stats);
+	expect_u64_eq(1, stats.ndallocs, "Expected one central return");
+	uint64_t maps = stats.nchunk_maps;
+
+	edata_t *b = hpa_alloc(tsdn, &test_data->shards[1], HUGEPAGE, PAGE,
+	    false, false, false, &deferred_work_generated);
+	assert_ptr_not_null(b, "Unexpected shard B allocation failure");
+	expect_ptr_eq(
+	    addr, edata_addr_get(b), "Shard B should reuse shard A's pageslab");
+	hpa_central_stats_read(tsdn, &test_data->central, &stats);
+	expect_u64_eq(maps, stats.nchunk_maps,
+	    "Cross-shard reuse should not map another chunk");
+	expect_u64_eq(1, stats.nreuses, "Expected one cross-shard reuse");
+
+	hpa_dalloc(tsdn, &test_data->shards[1], b, &deferred_work_generated);
+	destroy_test_data_shared(test_data);
+}
+TEST_END
+
+TEST_BEGIN(test_return_cross_shard_dirty) {
+	test_skip_if(!hpa_supported() || !config_stats);
+	/*
+	 * Fresh pageslabs must start clean for the dirty-page counts below;
+	 * force the mode instead of skipping so the test stays deterministic
+	 * on THP-always hosts too.
+	 */
+	system_thp_mode_t old_thp_mode = init_system_thp_mode;
+	init_system_thp_mode = system_thp_mode_madvise;
+
+	hpa_hooks_t hooks;
+	hooks.map = &defer_test_map;
+	hooks.unmap = &defer_test_unmap;
+	hooks.purge = &defer_test_purge;
+	hooks.hugify = &defer_test_hugify;
+	hooks.dehugify = &defer_test_dehugify;
+	hooks.curtime = &defer_test_curtime;
+	hooks.ms_since = &defer_test_ms_since;
+	hooks.vectorized_purge = &defer_vectorized_purge;
+
+	hpa_shard_opts_t opts = test_hpa_shard_opts_aggressive();
+	opts.deferral_allowed = true;
+	opts.min_purge_interval_ms = 0;
+	opts.purge_threshold = PAGE;
+	opts.hugify_style = hpa_hugify_style_lazy;
+	shared_test_data_t *test_data = create_test_data_shared(
+	    &hooks, &opts, /* dirty_max */ 64 * HUGEPAGE);
+	tsdn_t *tsdn = tsd_tsdn(tsd_fetch());
+	bool    deferred_work_generated = false;
+	nstime_init(&defer_curtime, 10 * 1000 * 1000);
+	ndefer_purge_calls = 0;
+
+	edata_t *a = hpa_alloc(tsdn, &test_data->shards[0], 2 * PAGE, PAGE,
+	    false, false, false, &deferred_work_generated);
+	assert_ptr_not_null(a, "Unexpected shard A allocation failure");
+	void *addr = edata_addr_get(a);
+	hpa_dalloc(tsdn, &test_data->shards[0], a, &deferred_work_generated);
+	hpa_shard_do_deferred_work(tsdn, &test_data->shards[0]);
+	expect_zu_eq(0, test_data->shards[0].psset.stats.merged.npageslabs,
+	    "Shard A should hand its dirty empty pageslab to the pool");
+	expect_zu_eq(0, ndefer_purge_calls,
+	    "Handing a pageslab to the pool should not purge it");
+	hpa_central_stats_t stats;
+	hpa_central_stats_read(tsdn, &test_data->central, &stats);
+	expect_u64_eq(1, stats.ndalloc_dirty, "Expected one dirty return");
+	expect_zu_eq(
+	    2, stats.ndirty_pages, "The pool should own 2 dirty pages");
+
+	edata_t *b = hpa_alloc(tsdn, &test_data->shards[1], PAGE, PAGE, false,
+	    false, false, &deferred_work_generated);
+	assert_ptr_not_null(b, "Unexpected shard B allocation failure");
+	expect_ptr_eq(addr, edata_addr_get(b),
+	    "Shard B should reuse shard A's dirty pageslab");
+	hpa_central_stats_read(tsdn, &test_data->central, &stats);
+	expect_u64_eq(1, stats.nreuses_dirty, "Expected one dirty reuse");
+	expect_zu_eq(
+	    0, stats.ndirty_pages, "The pool should own no dirty pages");
+	expect_zu_eq(1, test_data->shards[1].psset.stats.merged.ndirty,
+	    "Shard B should account for the inherited dirty page");
+
+	hpa_dalloc(tsdn, &test_data->shards[1], b, &deferred_work_generated);
+	destroy_test_data_shared(test_data);
+	expect_zu_eq(0, ndefer_purge_calls,
+	    "Destroy should hand dirty pageslabs to the pool unpurged");
+	init_system_thp_mode = old_thp_mode;
+}
+TEST_END
+
+TEST_BEGIN(test_pool_trim_stamps_last_purge) {
+	test_skip_if(!hpa_supported() || !config_stats);
+	/*
+	 * Fresh pageslabs must start clean for the dirty-page counts below;
+	 * force the mode instead of skipping so the test stays deterministic
+	 * on THP-always hosts too.
+	 */
+	system_thp_mode_t old_thp_mode = init_system_thp_mode;
+	init_system_thp_mode = system_thp_mode_madvise;
+
+	hpa_hooks_t hooks;
+	hooks.map = &defer_test_map;
+	hooks.unmap = &defer_test_unmap;
+	hooks.purge = &defer_test_purge;
+	hooks.hugify = &defer_test_hugify;
+	hooks.dehugify = &defer_test_dehugify;
+	hooks.curtime = &defer_test_curtime;
+	hooks.ms_since = &defer_test_ms_since;
+	hooks.vectorized_purge = &defer_vectorized_purge;
+
+	hpa_shard_opts_t opts = test_hpa_shard_opts_aggressive();
+	opts.deferral_allowed = true;
+	opts.min_purge_interval_ms = 0;
+	opts.purge_threshold = PAGE;
+	opts.hugify_style = hpa_hugify_style_lazy;
+	shared_test_data_t *test_data = create_test_data_shared(
+	    &hooks, &opts, /* dirty_max */ PAGE);
+	tsdn_t *tsdn = tsd_tsdn(tsd_fetch());
+	bool    deferred_work_generated = false;
+	nstime_init(&defer_curtime, 10 * 1000 * 1000);
+	ndefer_purge_calls = 0;
+
+	edata_t *a = hpa_alloc(tsdn, &test_data->shards[0], 2 * PAGE, PAGE,
+	    false, false, false, &deferred_work_generated);
+	assert_ptr_not_null(a, "Unexpected allocation failure");
+	hpa_dalloc(tsdn, &test_data->shards[0], a, &deferred_work_generated);
+
+	/*
+	 * The pool budget holds a single page while this pageslab carries
+	 * two dirty ones, so handing it over overshoots the budget: central
+	 * must trim (purge) synchronously inside the return-only purge pass,
+	 * which must stamp last_purge even though the batch is empty.
+	 */
+	nstime_init(&defer_curtime, 11 * 1000 * 1000);
+	hpa_shard_do_deferred_work(tsdn, &test_data->shards[0]);
+	expect_true(ndefer_purge_calls > 0,
+	    "An over-budget pool return should trim (purge) synchronously");
+	hpa_central_stats_t stats;
+	hpa_central_stats_read(tsdn, &test_data->central, &stats);
+	expect_true(stats.ndirty_purges > 0,
+	    "The over-budget return should have trimmed the pool");
+	expect_u64_eq(nstime_ns(&test_data->shards[0].last_purge),
+	    nstime_ns(&defer_curtime),
+	    "A trimming return-only pass should stamp last_purge exactly");
+
+	destroy_test_data_shared(test_data);
+	init_system_thp_mode = old_thp_mode;
+}
+TEST_END
+
 int
 main(void) {
 	/*
@@ -1937,5 +2168,7 @@ main(void) {
 	    test_eager_no_hugify_on_threshold,
 	    test_hpa_hugify_style_none_huge_no_syscall,
 	    test_experimental_hpa_enforce_hugify, test_expand_shrink,
-	    test_expand_shrink_edges, test_expand_blocked_by_sec);
+	    test_expand_shrink_edges, test_expand_blocked_by_sec,
+	    test_return_cross_shard, test_return_cross_shard_dirty,
+	    test_pool_trim_stamps_last_purge);
 }

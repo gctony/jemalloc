@@ -440,6 +440,36 @@ hpa_purge_finish_hp(
 	psset_update_end(&shard->psset, hp_item->hp);
 }
 
+static void
+hpa_return_clean_empties(
+    tsdn_t *tsdn, hpa_shard_t *shard, hpa_purge_batch_t *batch) {
+	malloc_mutex_assert_owner(tsdn, &shard->mtx);
+
+	size_t nreturn = 0;
+	for (size_t i = 0; i < batch->item_cnt; i++) {
+		hpdata_t *ps = batch->items[i].hp;
+		if (!hpdata_empty(ps) || hpdata_ntouched_get(ps) != 0
+		    || hpdata_changing_state_get(ps)
+		    || !hpdata_alloc_allowed_get(ps)) {
+			continue;
+		}
+		hpa_purge_item_t tmp = batch->items[nreturn];
+		batch->items[nreturn] = batch->items[i];
+		batch->items[i] = tmp;
+		psset_remove(&shard->psset, ps);
+		nreturn++;
+	}
+
+	if (nreturn == 0) {
+		return;
+	}
+	malloc_mutex_unlock(tsdn, &shard->mtx);
+	for (size_t i = 0; i < nreturn; i++) {
+		hpa_central_dalloc(tsdn, shard->central, batch->items[i].hp);
+	}
+	malloc_mutex_lock(tsdn, &shard->mtx);
+}
+
 /* Returns number of huge pages purged. */
 static inline size_t
 hpa_purge(tsdn_t *tsdn, hpa_shard_t *shard, size_t max_hp) {
@@ -458,12 +488,29 @@ hpa_purge(tsdn_t *tsdn, hpa_shard_t *shard, size_t max_hp) {
 	    .range_watermark = hpa_process_madvise_max_iovec_len(),
 	};
 	assert(batch.range_watermark > 0);
+	/* With a dirty pool, empty pageslabs go to it instead of being purged. */
+	const bool return_dirty = shard->central->use_pool
+	    && shard->central->dirty_max > 0;
+	hpdata_t  *to_return[HPA_PURGE_BATCH_MAX];
 
 	while (1) {
 		hpa_batch_pass_start(&batch);
 		assert(hpa_batch_empty(&batch));
-		while (
-		    !hpa_batch_full(&batch) && hpa_should_purge(tsdn, shard)) {
+		size_t nreturn = 0;
+		while (!hpa_batch_full(&batch) && nreturn < HPA_PURGE_BATCH_MAX
+		    && hpa_should_purge(tsdn, shard)) {
+			if (return_dirty) {
+				hpdata_t *ps = psset_pick_purge(&shard->psset);
+				if (ps == NULL) {
+					break;
+				}
+				if (hpdata_empty(ps)) {
+					psset_remove(&shard->psset, ps);
+					to_return[nreturn++] = ps;
+					batch.npurged_hp_total++;
+					continue;
+				}
+			}
 			size_t ndirty = hpa_purge_start_hp(&batch, shard);
 			if (ndirty == 0) {
 				break;
@@ -472,13 +519,38 @@ hpa_purge(tsdn_t *tsdn, hpa_shard_t *shard, size_t max_hp) {
 			batch.npurged_hp_total++;
 		}
 
-		if (hpa_batch_empty(&batch)) {
+		if (hpa_batch_empty(&batch) && nreturn == 0) {
 			break;
 		}
 		hpa_hooks_t *hooks = &shard->central->hooks;
 		malloc_mutex_unlock(tsdn, &shard->mtx);
-		hpa_purge_batch(hooks, batch.items, batch.item_cnt);
+		if (!hpa_batch_empty(&batch)) {
+			hpa_purge_batch(hooks, batch.items, batch.item_cnt);
+		}
+		for (size_t i = 0; i < nreturn; i++) {
+			hpa_central_dalloc(tsdn, shard->central, to_return[i]);
+		}
 		malloc_mutex_lock(tsdn, &shard->mtx);
+		if (hpa_batch_empty(&batch)) {
+			/*
+			 * A return-only pass may still have purged: central
+			 * trims over-budget dirty slots synchronously during
+			 * the dallocs above (cap enforcement can't wait for
+			 * the purge interval).  Stamp the purge time so the
+			 * background throttle sees it.  This also fires when
+			 * the pool absorbs every return without purging; the
+			 * returns then stand in for the purges the legacy
+			 * path would have issued, at its cadence.  nreturn > 0
+			 * implies the pool path, so the legacy eden path is
+			 * unaffected.
+			 */
+			if (nreturn > 0) {
+				shard->central->hooks.curtime(
+				    &shard->last_purge,
+				    /* first_reading */ false);
+			}
+			continue;
+		}
 
 		/* The shard updates */
 		shard->npending_purge -= batch.ndirty_in_batch;
@@ -487,6 +559,9 @@ hpa_purge(tsdn_t *tsdn, hpa_shard_t *shard, size_t max_hp) {
 		    /* first_reading */ false);
 		for (size_t i = 0; i < batch.item_cnt; ++i) {
 			hpa_purge_finish_hp(tsdn, shard, &batch.items[i]);
+		}
+		if (shard->central->use_pool) {
+			hpa_return_clean_empties(tsdn, shard, &batch);
 		}
 	}
 	malloc_mutex_assert_owner(tsdn, &shard->mtx);
