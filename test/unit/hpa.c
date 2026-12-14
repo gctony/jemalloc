@@ -114,8 +114,8 @@ create_test_data_with_sec(const hpa_hooks_t *hooks, hpa_shard_opts_t *opts,
 	err = emap_init(&test_data->emap, test_data->base, /* zeroed */ false);
 	assert_false(err, "");
 
-	err = hpa_central_init(&test_data->central, test_data->base, hooks,
-	    /* dirty_max */ 0, /* use_pool */ false);
+	err = hpa_central_init(&test_data->central, test_data->base,
+	    hooks, /* dirty_max */ 0, /* use_pool */ true);
 	assert_false(err, "");
 	tsdn_t *tsdn = tsd_tsdn(tsd_fetch());
 	err = hpa_shard_init(tsdn, &test_data->shard, &test_data->central,
@@ -1036,7 +1036,13 @@ TEST_BEGIN(test_starts_huge) {
 	psset_stats_t *stat = &shard->psset.stats;
 	expect_zu_eq(
 	    stat->empty_slabs[1].npageslabs, 0, "Expected zero huge slabs");
-	expect_zu_eq(stat->empty_slabs[0].npageslabs, 1, "Expected 1 nh slab");
+	expect_zu_eq(stat->empty_slabs[0].npageslabs, 0,
+	    "Purged empty slab should return to the central pool");
+	hpa_central_stats_t central_stats;
+	hpa_central_stats_read(
+	    tsdn, &((test_data_t *)shard)->central, &central_stats);
+	expect_u64_eq(1, central_stats.ndallocs,
+	    "Purged empty slab should count as a return");
 	expect_zu_eq(stat->full_slabs[0].npageslabs, 0, "");
 	expect_zu_eq(stat->full_slabs[1].npageslabs, 0, "");
 	expect_zu_eq(
@@ -1052,6 +1058,10 @@ TEST_BEGIN(test_starts_huge) {
 	    false, false, &deferred_work_generated);
 	expect_ptr_not_null(edatas[1], "Unexpected null edata");
 	expect_false(deferred_work_generated, "No page is purgable");
+	hpa_central_stats_read(
+	    tsdn, &((test_data_t *)shard)->central, &central_stats);
+	expect_u64_eq(1, central_stats.nreuses,
+	    "The returned pageslab should be recycled");
 
 	expect_zu_eq(stat->empty_slabs[1].npageslabs, 0, "");
 	expect_zu_eq(stat->empty_slabs[0].npageslabs, 0, "");
@@ -1142,6 +1152,11 @@ TEST_BEGIN(test_start_huge_purge_empty_only) {
 	expect_true(deferred_work_generated, "");
 	expect_zu_eq(1, ndefer_purge_calls, "Should purge, no purge interval");
 	expect_zu_eq(HUGEPAGE, npurge_size, "Purge whole folio");
+	hpa_central_stats_t central_stats;
+	hpa_central_stats_read(
+	    tsdn, &((test_data_t *)shard)->central, &central_stats);
+	expect_u64_eq(1, central_stats.ndallocs,
+	    "The clean empty pageslab should be returned");
 	expect_zu_eq(shard->psset.stats.merged.ndirty, 1, "");
 	expect_zu_eq(shard->psset.stats.merged.nactive, HUGEPAGE_PAGES - 1, "");
 
@@ -1153,6 +1168,10 @@ TEST_BEGIN(test_start_huge_purge_empty_only) {
 	/* Allocate and free 2*PAGE so that it spills into second page again */
 	edatas[0] = hpa_alloc(tsdn, shard, 2 * PAGE, PAGE, false, false,
 	    false, &deferred_work_generated);
+	hpa_central_stats_read(
+	    tsdn, &((test_data_t *)shard)->central, &central_stats);
+	expect_u64_eq(1, central_stats.nreuses,
+	    "The returned pageslab should satisfy the next grow");
 	hpa_dalloc(tsdn, shard, edatas[0], &deferred_work_generated);
 	expect_true(deferred_work_generated, "");
 	hpa_shard_do_deferred_work(tsdn, shard);
@@ -1210,8 +1229,15 @@ TEST_BEGIN(test_assume_huge_purge_fully) {
 
 	/* Stats should say no active */
 	expect_zu_eq(shard->psset.stats.merged.nactive, 0, "");
-	expect_zu_eq(
-	    shard->psset.stats.empty_slabs[0].npageslabs, 1, "Non huge");
+	expect_zu_eq(shard->psset.stats.empty_slabs[0].npageslabs, 0,
+	    "Purged empty slab should return to the central pool");
+	expect_zu_eq(shard->psset.stats.merged.npageslabs, 0,
+	    "Shard should retain no pageslabs");
+	hpa_central_stats_t central_stats;
+	hpa_central_stats_read(
+	    tsdn, &((test_data_t *)shard)->central, &central_stats);
+	expect_zu_eq(0, central_stats.nactive,
+	    "Central pool should have no checked-out pageslabs");
 	npurge_size = 0;
 	edatas[0] = hpa_alloc(tsdn, shard, PAGE, PAGE, false, false,
 	    false, &deferred_work_generated);
@@ -2141,6 +2167,82 @@ TEST_BEGIN(test_pool_trim_stamps_last_purge) {
 }
 TEST_END
 
+TEST_BEGIN(test_destroy_returns_dirty) {
+	test_skip_if(!hpa_supported() || !config_stats);
+
+	hpa_hooks_t hooks;
+	hooks.map = &defer_test_map;
+	hooks.unmap = &defer_test_unmap;
+	hooks.purge = &defer_test_purge;
+	hooks.hugify = &defer_test_hugify;
+	hooks.dehugify = &defer_test_dehugify;
+	hooks.curtime = &defer_test_curtime;
+	hooks.ms_since = &defer_test_ms_since;
+	hooks.vectorized_purge = &defer_vectorized_purge;
+
+	hpa_shard_opts_t opts = test_hpa_shard_opts_default;
+	opts.deferral_allowed = true;
+	hpa_shard_t *shard = create_test_data(&hooks, &opts);
+	test_data_t *test_data = (test_data_t *)shard;
+	tsdn_t      *tsdn = tsd_tsdn(tsd_fetch());
+	bool         deferred_work_generated = false;
+	ndefer_purge_calls = 0;
+
+	edata_t *edata = hpa_alloc(tsdn, shard, PAGE, PAGE, false, false, false,
+	    &deferred_work_generated);
+	assert_ptr_not_null(edata, "Unexpected allocation failure");
+	hpa_dalloc(tsdn, shard, edata, &deferred_work_generated);
+	expect_zu_eq(0, ndefer_purge_calls,
+	    "Deferred dirty pageslab should not be purged before destroy");
+	hpa_shard_destroy(tsdn, shard);
+	expect_zu_eq(1, ndefer_purge_calls,
+	    "Destroy should purge the dirty pageslab exactly once");
+	hpa_central_stats_t stats;
+	hpa_central_stats_read(tsdn, &test_data->central, &stats);
+	expect_u64_eq(
+	    1, stats.ndalloc_purges, "Destroy-time purge should be counted");
+	destroy_test_data(shard);
+}
+TEST_END
+
+TEST_BEGIN(test_destroy_keeps_dirty) {
+	test_skip_if(!hpa_supported() || !config_stats);
+
+	hpa_hooks_t hooks;
+	hooks.map = &defer_test_map;
+	hooks.unmap = &defer_test_unmap;
+	hooks.purge = &defer_test_purge;
+	hooks.hugify = &defer_test_hugify;
+	hooks.dehugify = &defer_test_dehugify;
+	hooks.curtime = &defer_test_curtime;
+	hooks.ms_since = &defer_test_ms_since;
+	hooks.vectorized_purge = &defer_vectorized_purge;
+
+	hpa_shard_opts_t opts = test_hpa_shard_opts_default;
+	opts.deferral_allowed = true;
+	hpa_shard_t *shard = create_test_data(&hooks, &opts);
+	test_data_t *test_data = (test_data_t *)shard;
+	test_data->central.dirty_max = 64 * HUGEPAGE;
+	tsdn_t *tsdn = tsd_tsdn(tsd_fetch());
+	bool    deferred_work_generated = false;
+	ndefer_purge_calls = 0;
+
+	edata_t *edata = hpa_alloc(tsdn, shard, PAGE, PAGE, false, false, false,
+	    &deferred_work_generated);
+	assert_ptr_not_null(edata, "Unexpected allocation failure");
+	hpa_dalloc(tsdn, shard, edata, &deferred_work_generated);
+	hpa_shard_destroy(tsdn, shard);
+	expect_zu_eq(0, ndefer_purge_calls,
+	    "Destroy should hand the dirty pageslab to the pool unpurged");
+	hpa_central_stats_t stats;
+	hpa_central_stats_read(tsdn, &test_data->central, &stats);
+	expect_u64_eq(1, stats.ndalloc_dirty, "Expected one dirty return");
+	expect_u64_eq(0, stats.ndalloc_purges, "Nothing should be purged");
+	expect_zu_eq(1, stats.ndirty, "The pool should keep the pageslab");
+	destroy_test_data(shard);
+}
+TEST_END
+
 int
 main(void) {
 	/*
@@ -2170,5 +2272,6 @@ main(void) {
 	    test_experimental_hpa_enforce_hugify, test_expand_shrink,
 	    test_expand_shrink_edges, test_expand_blocked_by_sec,
 	    test_return_cross_shard, test_return_cross_shard_dirty,
-	    test_pool_trim_stamps_last_purge);
+	    test_pool_trim_stamps_last_purge,
+	    test_destroy_returns_dirty, test_destroy_keeps_dirty);
 }

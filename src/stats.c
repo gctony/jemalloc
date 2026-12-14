@@ -2529,6 +2529,7 @@ stats_general_opts(emitter_t *emitter) {
 	OPT_WRITE_BOOL("experimental_hpa_start_huge_if_thp_always")
 	OPT_WRITE_BOOL("experimental_hpa_enforce_hugify")
 	OPT_WRITE_BOOL("experimental_hpa_central_pool")
+	OPT_WRITE_SIZE_T("experimental_hpa_central_dirty_max")
 	OPT_WRITE_BOOL("experimental_hpa_sec_trim")
 	OPT_WRITE_BOOL("retain")
 	OPT_WRITE_CHAR_P("dss")

@@ -60,7 +60,7 @@ create_test_data(const hpa_hooks_t *hooks, hpa_shard_opts_t *opts) {
 	assert_false(err, "");
 
 	err = hpa_central_init(&test_data->central, test_data->base, hooks,
-	    /* dirty_max */ 0, /* use_pool */ false);
+	    /* dirty_max */ 0, /* use_pool */ true);
 	assert_false(err, "");
 
 	sec_opts_t sec_opts = {0};
