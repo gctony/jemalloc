@@ -871,9 +871,10 @@ hpa_alloc_batch_psset(tsdn_t *tsdn, hpa_shard_t *shard, size_t size,
 	 * deallocations (and allocations of smaller sizes) may still succeed
 	 * while we're doing this potentially expensive system call.
 	 */
+	bool dirty = false;
 	hpdata_t *ps = hpa_central_extract(tsdn, shard->central, size,
 	    hpa_central_age_next(shard->central), hpa_is_hugify_eager(shard),
-	    &oom);
+	    &oom, &dirty);
 	if (ps == NULL) {
 		malloc_mutex_unlock(tsdn, &shard->grow_mtx);
 		return nsuccess;
@@ -887,6 +888,19 @@ hpa_alloc_batch_psset(tsdn_t *tsdn, hpa_shard_t *shard, size_t size,
 	malloc_mutex_lock(tsdn, &shard->mtx);
 	/* Publish the owner before the pageslab is reachable in the psset. */
 	hpdata_shard_set(ps, shard);
+	if (dirty) {
+		/*
+		 * A pageslab reused from the central dirty pool carries
+		 * touched pages but no purge/hugify policy state (dalloc
+		 * cleared it).  Recompute eligibility so it lands on the
+		 * purge list like any other dirty pageslab; without this a
+		 * reused slab that takes no allocations is dirty-counted
+		 * but never purgeable.  Fresh and clean reused pageslabs
+		 * skip this: their prepared state is already policy-correct,
+		 * matching the legacy eden path.
+		 */
+		hpa_update_purge_hugify_eligibility(tsdn, shard, ps);
+	}
 	psset_insert(&shard->psset, ps);
 	assert(nsuccess < min_nallocs);
 	assert(min_nallocs <= max_nallocs);

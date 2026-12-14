@@ -148,12 +148,28 @@ static hpdata_t *
 hpa_central_extract_with_lock(hpa_central_t *central, malloc_mutex_t *mtx,
     uint64_t age, bool hugify_eager, bool *oom) {
 	tsdn_t *tsdn = tsdn_fetch();
+	bool dirty;
 	malloc_mutex_lock(tsdn, mtx);
 	hpdata_t *ret = hpa_central_extract(tsdn, central, PAGE, age,
-	    hugify_eager, oom);
+	    hugify_eager, oom, &dirty);
+	malloc_mutex_unlock(tsdn, mtx);
+	(void)dirty;
+	return ret;
+}
+
+static hpdata_t *
+hpa_central_extract_with_lock_dirty(hpa_central_t *central,
+    malloc_mutex_t *mtx, uint64_t age, bool hugify_eager, bool *oom,
+    bool *r_dirty) {
+	tsdn_t *tsdn = tsdn_fetch();
+	malloc_mutex_lock(tsdn, mtx);
+	hpdata_t *ret = hpa_central_extract(tsdn, central, PAGE, age,
+	    hugify_eager, oom, r_dirty);
 	malloc_mutex_unlock(tsdn, mtx);
 	return ret;
 }
+
+static void hpa_pool_test_touch(hpdata_t *ps, size_t npages);
 
 static void
 hpa_test_shard_grow_mtx_init(malloc_mutex_t *mtx) {
@@ -288,6 +304,8 @@ static unsigned hpa_pool_test_map_calls;
 static unsigned hpa_pool_test_unmap_calls;
 static unsigned hpa_pool_test_purge_calls;
 static unsigned hpa_pool_test_hugify_calls;
+static void    *hpa_pool_test_last_purge;
+static size_t   hpa_pool_test_last_purge_size;
 static void    *hpa_pool_test_map_results[HPA_POOL_TEST_MAX_CALLS];
 static void    *hpa_pool_test_unmap_addrs[HPA_POOL_TEST_MAX_CALLS];
 static size_t   hpa_pool_test_unmap_sizes[HPA_POOL_TEST_MAX_CALLS];
@@ -301,6 +319,8 @@ hpa_pool_test_hooks_reset(void) {
 	hpa_pool_test_unmap_calls = 0;
 	hpa_pool_test_purge_calls = 0;
 	hpa_pool_test_hugify_calls = 0;
+	hpa_pool_test_last_purge = NULL;
+	hpa_pool_test_last_purge_size = 0;
 	memset(hpa_pool_test_map_results, 0,
 	    sizeof(hpa_pool_test_map_results));
 	memset(hpa_pool_test_unmap_addrs, 0,
@@ -341,6 +361,8 @@ hpa_pool_test_unmap(void *ptr, size_t size) {
 static void
 hpa_pool_test_purge(void *ptr, size_t size) {
 	hpa_pool_test_purge_calls++;
+	hpa_pool_test_last_purge = ptr;
+	hpa_pool_test_last_purge_size = size;
 }
 
 static bool
@@ -393,13 +415,13 @@ hpa_pool_test_stats(hpa_central_t *central) {
 
 static base_t *
 hpa_pool_test_central_init(hpa_central_t *central, malloc_mutex_t *grow_mtx,
-    unsigned arena_ind) {
+    unsigned arena_ind, size_t dirty_max) {
 	tsdn_t *tsdn = tsdn_fetch();
 	base_t *base = base_new(tsdn, arena_ind,
 	    &ehooks_default_extent_hooks, /* metadata_use_hooks */ true);
 	assert_ptr_not_null(base, "Unexpected base_new failure");
 	assert_false(hpa_central_init(central, base, &hpa_pool_test_hooks,
-	        /* dirty_max */ 0, /* use_pool */ true),
+	        dirty_max, /* use_pool */ true),
 	    "Unexpected hpa_central_init failure");
 	hpa_test_shard_grow_mtx_init(grow_mtx);
 	return base;
@@ -414,7 +436,7 @@ TEST_BEGIN(test_hpa_pool_mapping) {
 	hpa_central_t  central;
 	malloc_mutex_t grow_mtx;
 	base_t        *base = hpa_pool_test_central_init(&central, &grow_mtx,
-	    HPA_TEST_ARENA_IND + 10);
+	    HPA_TEST_ARENA_IND + 10, 0);
 
 	bool      oom;
 	hpdata_t *ps0 = hpa_central_extract_with_lock(
@@ -440,7 +462,7 @@ TEST_BEGIN(test_hpa_pool_mapping) {
 	hpa_pool_test_map_result(0, first);
 	hpa_pool_test_map_result(1, over);
 	base = hpa_pool_test_central_init(&central, &grow_mtx,
-	    HPA_TEST_ARENA_IND + 11);
+	    HPA_TEST_ARENA_IND + 11, 0);
 	ps0 = hpa_central_extract_with_lock(
 	    &central, &grow_mtx, 1, /* hugify_eager */ false, &oom);
 	uintptr_t trimmed = 13 * (uintptr_t)HPA_CHUNK_SIZE;
@@ -472,7 +494,7 @@ TEST_BEGIN(test_hpa_pool_hugify_and_growth) {
 	hpa_central_t  central;
 	malloc_mutex_t grow_mtx;
 	base_t        *base = hpa_pool_test_central_init(&central, &grow_mtx,
-	    HPA_TEST_ARENA_IND + 12);
+	    HPA_TEST_ARENA_IND + 12, 0);
 
 	bool oom;
 	for (size_t i = 0; i < HPA_CHUNK_NSLOTS; i++) {
@@ -520,7 +542,7 @@ TEST_BEGIN(test_hpa_pool_reuse) {
 	hpa_central_t  central;
 	malloc_mutex_t grow_mtx;
 	base_t        *base = hpa_pool_test_central_init(&central, &grow_mtx,
-	    HPA_TEST_ARENA_IND + 13);
+	    HPA_TEST_ARENA_IND + 13, 0);
 
 	hpdata_t *slots[HPA_CHUNK_NSLOTS + 1];
 	bool      oom;
@@ -574,6 +596,70 @@ TEST_BEGIN(test_hpa_pool_reuse) {
 }
 TEST_END
 
+TEST_BEGIN(test_hpa_pool_extract_dirty_flag) {
+	test_skip_if(!hpa_supported() || hpa_hugepage_size_exceeds_limit());
+	/*
+	 * The grow path recomputes purge eligibility only for true dirty-pool
+	 * reuse; pin the flag that drives it.  Force the THP mode so fresh
+	 * slots start clean and the clean case below stays deterministic on
+	 * THP-always hosts too.
+	 */
+	system_thp_mode_t old_thp_mode = init_system_thp_mode;
+	init_system_thp_mode = system_thp_mode_madvise;
+
+	hpa_pool_test_hooks_reset();
+	uintptr_t addr = 40 * (uintptr_t)HPA_CHUNK_SIZE;
+	hpa_pool_test_map_result(0, addr);
+	hpa_central_t  central;
+	malloc_mutex_t grow_mtx;
+	base_t        *base = hpa_pool_test_central_init(&central, &grow_mtx,
+	    HPA_TEST_ARENA_IND + 21, 64 * HUGEPAGE);
+
+	bool      oom;
+	bool      dirty = true;
+	hpdata_t *ps = hpa_central_extract_with_lock_dirty(&central,
+	    &grow_mtx, 1, /* hugify_eager */ false, &oom, &dirty);
+	assert_ptr_not_null(ps, "Unexpected extraction failure");
+	expect_false(dirty, "Fresh slots should not report dirty");
+
+	/* A clean return and re-extraction must still report clean. */
+	hpa_central_dalloc(tsdn_fetch(), &central, ps);
+	dirty = true;
+	ps = hpa_central_extract_with_lock_dirty(&central, &grow_mtx, 2,
+	    /* hugify_eager */ false, &oom, &dirty);
+	assert_ptr_not_null(ps, "Unexpected extraction failure");
+	expect_false(dirty, "Clean reused slots should not report dirty");
+
+	/* A dirty return must report dirty on re-extraction. */
+	hpa_pool_test_touch(ps, 1);
+	hpa_central_dalloc(tsdn_fetch(), &central, ps);
+	dirty = false;
+	ps = hpa_central_extract_with_lock_dirty(&central, &grow_mtx, 3,
+	    /* hugify_eager */ false, &oom, &dirty);
+	assert_ptr_not_null(ps, "Unexpected extraction failure");
+	expect_true(dirty, "Dirty reused slots should report dirty");
+	base_delete(tsdn_fetch(), base);
+
+	/* The legacy eden path never reports dirty. */
+	hpa_test_hooks_reset();
+	base = base_new(tsdn_fetch(), HPA_TEST_ARENA_IND + 22,
+	    &ehooks_default_extent_hooks, /* metadata_use_hooks */ true);
+	assert_ptr_not_null(base, "Unexpected base_new failure");
+	assert_false(hpa_central_init(&central, base, &hpa_test_hooks,
+	        /* dirty_max */ 0, /* use_pool */ false),
+	    "Unexpected hpa_central_init failure");
+	dirty = true;
+	ps = hpa_central_extract_with_lock_dirty(&central, &grow_mtx, 4,
+	    /* hugify_eager */ false, &oom, &dirty);
+	expect_false(oom, "Unexpected HPA central OOM");
+	expect_ptr_not_null(ps, "Unexpected HPA central extraction failure");
+	expect_false(dirty, "Eden extraction should not report dirty");
+	base_delete(tsdn_fetch(), base);
+
+	init_system_thp_mode = old_thp_mode;
+}
+TEST_END
+
 TEST_BEGIN(test_hpa_pool_failure_paths) {
 	test_skip_if(!hpa_supported() || hpa_hugepage_size_exceeds_limit());
 	hpa_pool_test_hooks_reset();
@@ -581,7 +667,7 @@ TEST_BEGIN(test_hpa_pool_failure_paths) {
 	hpa_central_t  central;
 	malloc_mutex_t grow_mtx;
 	base_t        *base = hpa_pool_test_central_init(&central, &grow_mtx,
-	    HPA_TEST_ARENA_IND + 14);
+	    HPA_TEST_ARENA_IND + 14, 0);
 	hpa_pool_test_map_fail = true;
 	bool oom = false;
 	hpdata_t *ps = hpa_central_extract_with_lock(&central, &grow_mtx, 1,
@@ -641,7 +727,7 @@ TEST_BEGIN(test_hpa_pool_fork) {
 	hpa_central_t  central;
 	malloc_mutex_t grow_mtx;
 	base_t        *base = hpa_pool_test_central_init(&central, &grow_mtx,
-	    HPA_TEST_ARENA_IND + 16);
+	    HPA_TEST_ARENA_IND + 16, 0);
 
 	tsdn_t *tsdn = tsdn_fetch();
 	tsd_t  *tsd = tsdn_tsd(tsdn);
@@ -676,10 +762,260 @@ TEST_BEGIN(test_hpa_pool_fork) {
 }
 TEST_END
 
+static void
+hpa_pool_test_touch(hpdata_t *ps, size_t npages) {
+	size_t                sz = npages * PAGE;
+	hpdata_alloc_offset_t offset;
+	assert_zu_eq(1, hpdata_find_alloc_offsets(ps, sz, &offset, 1),
+	    "Expected one allocation offset");
+	void *addr = hpdata_reserve_alloc_offset(ps, sz, &offset);
+	hpdata_post_reserve_alloc_offsets(ps, sz, &offset, 1);
+	hpdata_unreserve(ps, addr, sz);
+}
+
+TEST_BEGIN(test_hpa_pool_dirty_return) {
+	test_skip_if(!hpa_supported() || hpa_hugepage_size_exceeds_limit());
+	hpa_pool_test_hooks_reset();
+	uintptr_t addr = 24 * (uintptr_t)HPA_CHUNK_SIZE;
+	hpa_pool_test_map_result(0, addr);
+	hpa_central_t  central;
+	malloc_mutex_t grow_mtx;
+	base_t        *base = hpa_pool_test_central_init(&central, &grow_mtx,
+	    HPA_TEST_ARENA_IND + 17, 0);
+
+	bool      oom;
+	hpdata_t *ps = hpa_central_extract_with_lock(
+	    &central, &grow_mtx, 0, /* hugify_eager */ false, &oom);
+	hpdata_alloc_offset_t offset;
+	expect_zu_eq(1, hpdata_find_alloc_offsets(ps, PAGE, &offset, 1),
+	    "Expected one allocation offset");
+	void *allocation = hpdata_reserve_alloc_offset(ps, PAGE, &offset);
+	hpdata_post_reserve_alloc_offsets(ps, PAGE, &offset, 1);
+	expect_ptr_eq((void *)addr, allocation,
+	    "The first reservation should start at the pageslab address");
+	hpdata_unreserve(ps, allocation, PAGE);
+	hpa_central_dalloc(tsdn_fetch(), &central, ps);
+	expect_u_eq(1, hpa_pool_test_purge_calls,
+	    "Dirty return should purge exactly once");
+	expect_ptr_eq((void *)addr, hpa_pool_test_last_purge,
+	    "Dirty return should purge the pageslab address");
+	expect_zu_eq(HUGEPAGE, hpa_pool_test_last_purge_size,
+	    "Dirty return should purge one hugepage");
+	expect_zu_eq(0, hpdata_ntouched_get(ps),
+	    "Returned pageslab metadata should be clean");
+	hpa_central_stats_t stats = hpa_pool_test_stats(&central);
+	expect_u64_eq(
+	    1, stats.ndalloc_purges, "Dirty-return purge should be counted");
+	base_delete(tsdn_fetch(), base);
+}
+TEST_END
+
+TEST_BEGIN(test_hpa_pool_dirty_keep_and_pick) {
+	test_skip_if(!hpa_supported() || hpa_hugepage_size_exceeds_limit());
+	hpa_pool_test_hooks_reset();
+	uintptr_t addr = 32 * (uintptr_t)HPA_CHUNK_SIZE;
+	hpa_pool_test_map_result(0, addr);
+	/*
+	 * Fresh pageslabs must start clean and non-huge for the touched-page
+	 * counts below; force the mode instead of skipping so the test stays
+	 * deterministic on THP-always hosts too.
+	 */
+	system_thp_mode_t old_thp_mode = init_system_thp_mode;
+	init_system_thp_mode = system_thp_mode_madvise;
+	hpa_central_t  central;
+	malloc_mutex_t grow_mtx;
+	base_t        *base = hpa_pool_test_central_init(&central, &grow_mtx,
+	    HPA_TEST_ARENA_IND + 18, 64 * HUGEPAGE);
+
+	bool      oom;
+	hpdata_t *ps[4];
+	for (size_t i = 0; i < 4; i++) {
+		ps[i] = hpa_central_extract_with_lock(
+		    &central, &grow_mtx, i, /* hugify_eager */ false, &oom);
+	}
+	hpa_pool_test_touch(ps[0], 1);
+	hpdata_hugify(ps[1]);
+	hpa_pool_test_touch(ps[2], 2);
+	for (size_t i = 0; i < 4; i++) {
+		hpa_central_dalloc(tsdn_fetch(), &central, ps[i]);
+	}
+	expect_u_eq(0, hpa_pool_test_purge_calls,
+	    "Dirty returns under the cap should not purge");
+	expect_true(hpdata_huge_get(ps[1]), "Pooled slot should stay huge");
+	expect_false(hpdata_purge_allowed_get(ps[2]),
+	    "Pooled slots should not carry purge eligibility");
+	hpa_central_stats_t stats = hpa_pool_test_stats(&central);
+	expect_zu_eq(0, stats.nactive, "All slots were returned");
+	expect_zu_eq(HPA_CHUNK_NSLOTS, stats.nfree, "Pooled slots are free");
+	expect_zu_eq(3, stats.ndirty, "Unexpected dirty slot count");
+	expect_zu_eq(1, stats.ndirty_huge, "Unexpected dirty huge count");
+	expect_zu_eq(1 + HUGEPAGE_PAGES + 2, stats.ndirty_pages,
+	    "Unexpected dirty page count");
+	expect_u64_eq(3, stats.ndalloc_dirty, "Unexpected kept-dirty count");
+	expect_u64_eq(0, stats.ndalloc_purges, "Nothing should be purged");
+	expect_zu_eq(0, stats.nspare, "Dirty slots should pin their chunk");
+
+	hpdata_t *got = hpa_central_extract_with_lock(
+	    &central, &grow_mtx, 100, /* hugify_eager */ false, &oom);
+	expect_ptr_eq(ps[1], got, "Dirty huge slots should be picked first");
+	expect_true(hpdata_huge_get(got), "Reuse should keep hugeness");
+	expect_zu_eq(HUGEPAGE_PAGES, hpdata_ntouched_get(got),
+	    "Reuse should keep touched pages");
+	expect_u64_eq(100, hpdata_age_get(got), "Reuse should reset the age");
+	got = hpa_central_extract_with_lock(
+	    &central, &grow_mtx, 101, /* hugify_eager */ false, &oom);
+	expect_ptr_eq(ps[2], got,
+	    "The most recently returned dirty slot should be picked next");
+	expect_zu_eq(
+	    2, hpdata_ntouched_get(got), "Reuse should keep touched pages");
+	got = hpa_central_extract_with_lock(
+	    &central, &grow_mtx, 102, /* hugify_eager */ false, &oom);
+	expect_ptr_eq(ps[0], got, "Older dirty slots should come next");
+	got = hpa_central_extract_with_lock(
+	    &central, &grow_mtx, 103, /* hugify_eager */ false, &oom);
+	expect_ptr_eq(ps[3], got,
+	    "Without dirty slots the lowest clean slot should be picked");
+
+	stats = hpa_pool_test_stats(&central);
+	expect_zu_eq(0, stats.ndirty, "No dirty slots should remain");
+	expect_zu_eq(0, stats.ndirty_pages, "No dirty pages should remain");
+	expect_u64_eq(4, stats.nreuses, "Unexpected reuse count");
+	expect_u64_eq(3, stats.nreuses_dirty, "Unexpected dirty reuse count");
+	expect_u64_eq(
+	    1, stats.nreuses_dirty_huge, "Unexpected dirty huge reuse count");
+	expect_zu_eq(4, stats.nactive, "Unexpected active slot count");
+	expect_u_eq(1, hpa_pool_test_map_calls, "Reuse should not map");
+	init_system_thp_mode = old_thp_mode;
+	base_delete(tsdn_fetch(), base);
+}
+TEST_END
+
+TEST_BEGIN(test_hpa_pool_dirty_trim) {
+	test_skip_if(!hpa_supported() || hpa_hugepage_size_exceeds_limit());
+	hpa_pool_test_hooks_reset();
+	uintptr_t addr = 36 * (uintptr_t)HPA_CHUNK_SIZE;
+	hpa_pool_test_map_result(0, addr);
+	/*
+	 * Fresh pageslabs must start clean and non-huge for the touched-page
+	 * counts below; force the mode instead of skipping so the test stays
+	 * deterministic on THP-always hosts too.
+	 */
+	system_thp_mode_t old_thp_mode = init_system_thp_mode;
+	init_system_thp_mode = system_thp_mode_madvise;
+	hpa_central_t  central;
+	malloc_mutex_t grow_mtx;
+	base_t        *base = hpa_pool_test_central_init(&central, &grow_mtx,
+	    HPA_TEST_ARENA_IND + 19, HUGEPAGE + 2 * PAGE);
+
+	bool      oom;
+	hpdata_t *ps[5];
+	for (size_t i = 0; i < 5; i++) {
+		ps[i] = hpa_central_extract_with_lock(
+		    &central, &grow_mtx, i, /* hugify_eager */ false, &oom);
+	}
+	hpa_pool_test_touch(ps[0], 1);
+	hpdata_hugify(ps[1]);
+	hpa_pool_test_touch(ps[2], 1);
+	hpa_pool_test_touch(ps[3], 1);
+	hpa_pool_test_touch(ps[4], 1);
+	for (size_t i = 0; i < 3; i++) {
+		hpa_central_dalloc(tsdn_fetch(), &central, ps[i]);
+	}
+	expect_u_eq(0, hpa_pool_test_purge_calls, "Cap reached, not exceeded");
+
+	hpa_central_dalloc(tsdn_fetch(), &central, ps[3]);
+	expect_u_eq(1, hpa_pool_test_purge_calls, "Exceeding the cap should purge");
+	expect_ptr_eq(hpdata_addr_get(ps[0]), hpa_pool_test_last_purge,
+	    "The oldest non-huge slot should be purged first");
+	expect_zu_eq(HUGEPAGE, hpa_pool_test_last_purge_size,
+	    "Eviction should purge the whole hugepage");
+	expect_zu_eq(0, hpdata_ntouched_get(ps[0]), "Evicted slot is clean");
+
+	hpa_central_dalloc(tsdn_fetch(), &central, ps[4]);
+	expect_u_eq(2, hpa_pool_test_purge_calls, "Exceeding the cap should purge");
+	expect_ptr_eq(hpdata_addr_get(ps[2]), hpa_pool_test_last_purge,
+	    "Non-huge slots should be evicted before older huge ones");
+
+	hpa_central_stats_t stats = hpa_pool_test_stats(&central);
+	expect_zu_eq(3, stats.ndirty, "Unexpected dirty slot count");
+	expect_zu_eq(HUGEPAGE_PAGES + 2, stats.ndirty_pages,
+	    "Dirty pages should be back at the cap");
+	expect_u64_eq(2, stats.ndirty_purges, "Unexpected eviction count");
+	expect_u64_eq(5, stats.ndalloc_dirty, "Unexpected kept-dirty count");
+
+	central.dirty_max = PAGE;
+	hpdata_t *got = hpa_central_extract_with_lock(
+	    &central, &grow_mtx, 10, /* hugify_eager */ false, &oom);
+	expect_ptr_eq(ps[1], got, "Dirty huge slots should be picked first");
+	hpa_central_dalloc(tsdn_fetch(), &central, got);
+	expect_u_eq(5, hpa_pool_test_purge_calls,
+	    "Lowering the cap should evict every dirty slot over it");
+	expect_ptr_eq(hpdata_addr_get(ps[1]), hpa_pool_test_last_purge,
+	    "Huge slots should be evicted after non-huge ones");
+	expect_false(hpdata_huge_get(ps[1]), "Evicted slot is not huge");
+	expect_true(hpdata_purged_when_empty_and_huge_get(ps[1]),
+	    "Evicting a huge slot should record that it was huge");
+	stats = hpa_pool_test_stats(&central);
+	expect_zu_eq(0, stats.ndirty, "No dirty slots should remain");
+	expect_zu_eq(0, stats.ndirty_pages, "No dirty pages should remain");
+	expect_zu_eq(1, stats.nspare, "Clean chunk should become spare");
+	init_system_thp_mode = old_thp_mode;
+	base_delete(tsdn_fetch(), base);
+}
+TEST_END
+
+TEST_BEGIN(test_hpa_pool_dirty_trim_unmaps) {
+	test_skip_if(!hpa_supported() || hpa_hugepage_size_exceeds_limit());
+	hpa_pool_test_hooks_reset();
+	/* Forced madvise mode: see the dirty-pool tests above. */
+	system_thp_mode_t old_thp_mode = init_system_thp_mode;
+	init_system_thp_mode = system_thp_mode_madvise;
+	uintptr_t first = 40 * (uintptr_t)HPA_CHUNK_SIZE;
+	uintptr_t second = first + HPA_CHUNK_SIZE;
+	hpa_pool_test_map_result(0, first);
+	hpa_pool_test_map_result(1, second);
+	hpa_central_t  central;
+	malloc_mutex_t grow_mtx;
+	base_t        *base = hpa_pool_test_central_init(&central, &grow_mtx,
+	    HPA_TEST_ARENA_IND + 20, PAGE);
+
+	hpdata_t *slots[HPA_CHUNK_NSLOTS + 1];
+	bool      oom;
+	for (size_t i = 0; i < HPA_CHUNK_NSLOTS + 1; i++) {
+		slots[i] = hpa_central_extract_with_lock(&central, &grow_mtx, i,
+		    /* hugify_eager */ false, &oom);
+	}
+	for (size_t i = 0; i < HPA_CHUNK_NSLOTS; i++) {
+		hpa_central_dalloc(tsdn_fetch(), &central, slots[i]);
+	}
+	hpa_central_stats_t stats = hpa_pool_test_stats(&central);
+	expect_zu_eq(1, stats.nspare, "The clean low chunk should be spare");
+
+	hpa_pool_test_touch(slots[HPA_CHUNK_NSLOTS], 2);
+	hpa_central_dalloc(tsdn_fetch(), &central, slots[HPA_CHUNK_NSLOTS]);
+	expect_u_eq(1, hpa_pool_test_purge_calls,
+	    "A return over the cap should be purged right away");
+	expect_u_eq(1, hpa_pool_test_unmap_calls,
+	    "Evicting the last slot of a chunk should unmap a spare");
+	expect_ptr_eq((void *)second, hpa_pool_test_unmap_addrs[0],
+	    "The higher-addressed chunk should be unmapped");
+	stats = hpa_pool_test_stats(&central);
+	expect_zu_eq(1, stats.nchunks, "One chunk should remain mapped");
+	expect_zu_eq(1, stats.nspare, "The low chunk should stay spare");
+	expect_zu_eq(0, stats.ndirty, "No dirty slots should remain");
+	expect_u64_eq(1, stats.ndirty_purges, "Unexpected eviction count");
+	init_system_thp_mode = old_thp_mode;
+	base_delete(tsdn_fetch(), base);
+}
+TEST_END
+
 int
 main(void) {
 	return test_no_reentrancy(test_hpa_central_extract_eden,
 	    test_hpa_central_failure_paths, test_hpa_pool_mapping,
 	    test_hpa_pool_hugify_and_growth, test_hpa_pool_reuse,
-	    test_hpa_pool_failure_paths, test_hpa_pool_fork);
+	    test_hpa_pool_extract_dirty_flag,
+	    test_hpa_pool_failure_paths, test_hpa_pool_fork,
+	    test_hpa_pool_dirty_return, test_hpa_pool_dirty_keep_and_pick,
+	    test_hpa_pool_dirty_trim, test_hpa_pool_dirty_trim_unmaps);
 }

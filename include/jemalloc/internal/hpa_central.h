@@ -106,7 +106,7 @@ bool hpa_central_init(hpa_central_t *central, base_t *base,
     const hpa_hooks_t *hooks, size_t dirty_max, bool use_pool);
 
 hpdata_t *hpa_central_extract(tsdn_t *tsdn, hpa_central_t *central, size_t size,
-    uint64_t age, bool hugify_eager, bool *oom);
+    uint64_t age, bool hugify_eager, bool *oom, bool *r_dirty);
 void hpa_central_dalloc(tsdn_t *tsdn, hpa_central_t *central, hpdata_t *ps);
 
 void hpa_central_stats_read(

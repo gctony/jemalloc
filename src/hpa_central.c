@@ -159,6 +159,69 @@ hpa_central_extract_clean_locked(
 	return NULL;
 }
 
+static hpdata_empty_list_t *
+hpa_central_dirty_list(hpa_central_t *central, const hpdata_t *ps) {
+	return hpdata_huge_get(ps) ? &central->dirty_huge
+	                           : &central->dirty_nonhuge;
+}
+
+static void
+hpa_central_dirty_stats_add(hpa_central_t *central, const hpdata_t *ps) {
+	central->stats.ndirty++;
+	central->stats.ndirty_huge += hpdata_huge_get(ps) ? 1 : 0;
+	central->stats.ndirty_pages += hpdata_ntouched_get(ps);
+}
+
+static void
+hpa_central_dirty_stats_sub(hpa_central_t *central, const hpdata_t *ps) {
+	assert(central->stats.ndirty > 0);
+	assert(central->stats.ndirty_pages >= hpdata_ntouched_get(ps));
+	central->stats.ndirty--;
+	central->stats.ndirty_huge -= hpdata_huge_get(ps) ? 1 : 0;
+	central->stats.ndirty_pages -= hpdata_ntouched_get(ps);
+}
+
+static hpdata_t *
+hpa_central_extract_dirty_locked(hpa_central_t *central) {
+	hpdata_empty_list_t *list = &central->dirty_huge;
+	hpdata_t            *ps = hpdata_empty_list_first(list);
+	if (ps == NULL) {
+		list = &central->dirty_nonhuge;
+		ps = hpdata_empty_list_first(list);
+		if (ps == NULL) {
+			return NULL;
+		}
+	}
+	hpdata_empty_list_remove(list, ps);
+	hpa_central_dirty_stats_sub(central, ps);
+	central->stats.nactive++;
+	central->stats.nfree--;
+	central->stats.nextracts++;
+	central->stats.nreuses++;
+	central->stats.nreuses_dirty++;
+	if (hpdata_huge_get(ps)) {
+		central->stats.nreuses_dirty_huge++;
+	}
+	return ps;
+}
+
+/*
+ * Dirty huge slots first, then dirty non-huge ones (most recently returned
+ * first in both), then the lowest-addressed clean slot.
+ */
+static hpdata_t *
+hpa_central_extract_locked(
+    hpa_central_t *central, bool *dirty, bool *fresh, hpa_chunk_t **r_chunk) {
+	hpdata_t *ps = hpa_central_extract_dirty_locked(central);
+	*dirty = ps != NULL;
+	if (ps != NULL) {
+		*fresh = false;
+		*r_chunk = NULL;
+		return ps;
+	}
+	return hpa_central_extract_clean_locked(central, fresh, r_chunk);
+}
+
 static void
 hpa_central_slot_init(
     hpdata_t *ps, void *addr, uint64_t age, bool start_as_huge, bool fresh) {
@@ -179,7 +242,15 @@ hpa_central_slot_init(
 
 static void
 hpa_central_slot_prepare(hpdata_t *ps, hpa_chunk_t *chunk, uint64_t age,
-    bool hugify_eager, bool fresh) {
+    bool hugify_eager, bool dirty, bool fresh) {
+	if (dirty) {
+		/* Keep the touched pages and hugeness for the next owner. */
+		assert(hpdata_empty(ps));
+		assert(!hpdata_in_psset_get(ps));
+		hpdata_age_set(ps, age);
+		hpdata_assert_consistent(ps);
+		return;
+	}
 	bool start_as_huge = hugify_eager
 	    || (init_system_thp_mode == system_thp_mode_always
 	        && opt_experimental_hpa_start_huge_if_thp_always);
@@ -279,36 +350,43 @@ hpa_central_extract_eden(tsdn_t *tsdn, hpa_central_t *central, size_t size,
 
 hpdata_t *
 hpa_central_extract(tsdn_t *tsdn, hpa_central_t *central, size_t size,
-    uint64_t age, bool hugify_eager, bool *oom) {
+    uint64_t age, bool hugify_eager, bool *oom, bool *r_dirty) {
 	/* Don't yet support big allocations; these should get filtered out. */
 	assert(size <= HUGEPAGE);
 	/* The local shard must have serialized attempts to grow. */
 	witness_assert_positive_depth_to_rank(
 	    tsdn_witness_tsdp_get(tsdn), WITNESS_RANK_HPA_SHARD_GROW);
+	/* Every path below either returns NULL or overrides this. */
+	*r_dirty = false;
 	if (!central->use_pool) {
 		return hpa_central_extract_eden(
 		    tsdn, central, size, age, hugify_eager, oom);
 	}
 	*oom = false;
 
+	bool         dirty = false;
 	bool         fresh;
 	hpa_chunk_t *chunk;
 	malloc_mutex_lock(tsdn, &central->mtx);
-	hpdata_t *ps = hpa_central_extract_clean_locked(
-	    central, &fresh, &chunk);
+	hpdata_t *ps = hpa_central_extract_locked(
+	    central, &dirty, &fresh, &chunk);
 	malloc_mutex_unlock(tsdn, &central->mtx);
 	if (ps != NULL) {
-		hpa_central_slot_prepare(ps, chunk, age, hugify_eager, fresh);
+		*r_dirty = dirty;
+		hpa_central_slot_prepare(
+		    ps, chunk, age, hugify_eager, dirty, fresh);
 		return ps;
 	}
 
 	malloc_mutex_lock(tsdn, &central->grow_mtx);
 	malloc_mutex_lock(tsdn, &central->mtx);
-	ps = hpa_central_extract_clean_locked(central, &fresh, &chunk);
+	ps = hpa_central_extract_locked(central, &dirty, &fresh, &chunk);
 	if (ps != NULL) {
 		malloc_mutex_unlock(tsdn, &central->mtx);
 		malloc_mutex_unlock(tsdn, &central->grow_mtx);
-		hpa_central_slot_prepare(ps, chunk, age, hugify_eager, fresh);
+		*r_dirty = dirty;
+		hpa_central_slot_prepare(
+		    ps, chunk, age, hugify_eager, dirty, fresh);
 		return ps;
 	}
 	assert(central->spare == NULL);
@@ -362,7 +440,8 @@ hpa_central_extract(tsdn_t *tsdn, hpa_central_t *central, size_t size,
 	malloc_mutex_unlock(tsdn, &central->mtx);
 	malloc_mutex_unlock(tsdn, &central->grow_mtx);
 
-	hpa_central_slot_prepare(ps, chunk, age, hugify_eager, fresh);
+	hpa_central_slot_prepare(ps, chunk, age, hugify_eager,
+	    /* dirty */ false, fresh);
 	return ps;
 }
 
@@ -436,6 +515,42 @@ hpa_central_slot_free_locked(
 	return victim_addr;
 }
 
+/*
+ * Purges the oldest dirty slots, non-huge first, until under dirty_max.
+ * There is deliberately no bound on how many victims one return can purge
+ * synchronously; bounding foreground trim (and trimming in the background)
+ * is a graduation item, not needed for the experimental opt-in.
+ */
+static void
+hpa_central_dirty_trim_locked(tsdn_t *tsdn, hpa_central_t *central) {
+	malloc_mutex_assert_owner(tsdn, &central->mtx);
+	while (central->stats.ndirty_pages > (central->dirty_max >> LG_PAGE)) {
+		hpdata_empty_list_t *list = &central->dirty_nonhuge;
+		if (hpdata_empty_list_empty(list)) {
+			list = &central->dirty_huge;
+		}
+		hpdata_t *victim = hpdata_empty_list_last(list);
+		assert(victim != NULL);
+		hpdata_empty_list_remove(list, victim);
+		hpa_central_dirty_stats_sub(central, victim);
+		malloc_mutex_unlock(tsdn, &central->mtx);
+
+		hpa_central_slot_purge(central, victim);
+		size_t       ind;
+		hpa_chunk_t *chunk = hpa_central_chunk_of(victim, &ind);
+
+		malloc_mutex_lock(tsdn, &central->mtx);
+		central->stats.ndirty_purges++;
+		void *unmap_addr = hpa_central_slot_free_locked(
+		    central, chunk, ind);
+		if (unmap_addr != NULL) {
+			malloc_mutex_unlock(tsdn, &central->mtx);
+			central->hooks.unmap(unmap_addr, HPA_CHUNK_SIZE);
+			malloc_mutex_lock(tsdn, &central->mtx);
+		}
+	}
+}
+
 void
 hpa_central_dalloc(tsdn_t *tsdn, hpa_central_t *central, hpdata_t *ps) {
 	witness_assert_depth_to_rank(
@@ -447,10 +562,29 @@ hpa_central_dalloc(tsdn_t *tsdn, hpa_central_t *central, hpdata_t *ps) {
 		central->hooks.unmap(hpdata_addr_get(ps), HUGEPAGE);
 		return;
 	}
-	/* Pooled pageslabs belong to no shard. */
+	/* Pooled pageslabs belong to no shard, even if they stay dirty. */
 	hpdata_shard_clear(ps);
 
 	bool dirty = hpdata_ntouched_get(ps) > 0;
+	if (dirty && central->dirty_max > 0) {
+		/* Leave policy state to the next owner's shard. */
+		assert(hpdata_alloc_allowed_get(ps));
+		hpdata_purge_allowed_set(ps, false);
+		hpdata_disallow_hugify(ps);
+
+		malloc_mutex_lock(tsdn, &central->mtx);
+		hpdata_empty_list_prepend(
+		    hpa_central_dirty_list(central, ps), ps);
+		hpa_central_dirty_stats_add(central, ps);
+		central->stats.nactive--;
+		central->stats.nfree++;
+		central->stats.ndallocs++;
+		central->stats.ndalloc_dirty++;
+		hpa_central_dirty_trim_locked(tsdn, central);
+		malloc_mutex_unlock(tsdn, &central->mtx);
+		return;
+	}
+
 	if (dirty) {
 		hpa_central_slot_purge(central, ps);
 	}

@@ -166,7 +166,14 @@ expect_deferred_purging(unsigned arena_ind) {
 	 * and the background thread runs in between the deallocation and the
 	 * stats collection.  So we retry 10 times, and see if we *ever* see
 	 * deferred reclamation.
+	 *
+	 * With the shared central pool retaining dirty pageslabs, a reused
+	 * pageslab legitimately carries its touched pages into the shard, so
+	 * one extra slab's worth of dirt is expected.  The drain-to-zero
+	 * check below still guards against leaks.
 	 */
+	bool pool_keeps_dirty = opt_experimental_hpa_central_pool
+	    && opt_experimental_hpa_central_dirty_max > 0;
 	bool observed_dirty_page = false;
 	for (int i = 0; i < 10; i++) {
 		void *ptr = mallocx(
@@ -175,7 +182,8 @@ expect_deferred_purging(unsigned arena_ind) {
 		expect_zu_eq(0, empty_ndirty, "All pages should be active");
 		dallocx(ptr, MALLOCX_TCACHE_NONE);
 		empty_ndirty = get_empty_ndirty(arena_ind);
-		expect_true(empty_ndirty == 0 || empty_ndirty == 1 || opt_prof,
+		expect_true(empty_ndirty == 0 || empty_ndirty == 1 || opt_prof
+		    || (pool_keeps_dirty && empty_ndirty <= HUGEPAGE_PAGES),
 		    "Unexpected extra dirty page count: %zu", empty_ndirty);
 		if (empty_ndirty > 0) {
 			observed_dirty_page = true;
