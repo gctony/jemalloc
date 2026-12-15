@@ -593,6 +593,16 @@ jobs:
           - env:
               CC: gcc
               CXX: g++
+              CONFIGURE_FLAGS: --with-malloc-conf=hpa:true,experimental_hpa_central_pool:true
+              EXTRA_CFLAGS: "-Werror -Wno-array-bounds"
+          - env:
+              CC: gcc
+              CXX: g++
+              CONFIGURE_FLAGS: --with-malloc-conf=hpa:true,experimental_hpa_central_pool:true,experimental_hpa_central_dirty_max:67108864
+              EXTRA_CFLAGS: "-Werror -Wno-array-bounds"
+          - env:
+              CC: gcc
+              CXX: g++
               CONFIGURE_FLAGS: "--enable-dynamic-page-size --with-min-lg-page=12 --with-max-lg-page=12 --with-malloc-conf=lg_page:12 --enable-debug"
               EXTRA_CFLAGS: "-Werror -Wno-array-bounds"
           - env:
@@ -717,8 +727,8 @@ jobs:
         EXTRA_CFLAGS: ${{ matrix.env.EXTRA_CFLAGS }}
         SDT_BACKEND: ${{ matrix.env.SDT_BACKEND }}
       run: |
-        # Verify the script generates the same output
-        ./scripts/gen_gh_actions.py > gh_actions_script.yml
+        # Verify the checked-in workflow matches the generator output
+        ./scripts/gen_gh_actions.py linux | diff -u .github/workflows/linux-ci.yml -
 
         # Run autoconf
         autoconf
@@ -843,6 +853,11 @@ jobs:
           - env:
               CC: gcc
               CXX: g++
+              CONFIGURE_FLAGS: --with-malloc-conf=hpa:true,experimental_hpa_central_pool:true
+              EXTRA_CFLAGS: "-Werror -Wno-array-bounds"
+          - env:
+              CC: gcc
+              CXX: g++
               CONFIGURE_FLAGS: "--enable-dynamic-page-size --enable-debug"
               EXTRA_CFLAGS: "-Werror -Wno-array-bounds"
 
@@ -892,8 +907,8 @@ jobs:
         EXTRA_CFLAGS: ${{ matrix.env.EXTRA_CFLAGS }}
         SDT_BACKEND: ${{ matrix.env.SDT_BACKEND }}
       run: |
-        # Verify the script generates the same output
-        ./scripts/gen_gh_actions.py > gh_actions_script.yml
+        # Verify the checked-in workflow matches the generator output
+        ./scripts/gen_gh_actions.py linux | diff -u .github/workflows/linux-ci.yml -
 
         # Run autoconf
         autoconf

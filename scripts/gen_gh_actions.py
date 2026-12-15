@@ -389,6 +389,28 @@ def generate_linux_job(arch):
             'EXTRA_CFLAGS': '-Werror -Wno-array-bounds'
         })
 
+    # Shared HPA central pool coverage.  The plain variant runs on all
+    # arches; the dirty-pool variant runs only on AMD64 to bound matrix
+    # size.
+    hpa_pool_entries = [
+        {
+            'CC': 'gcc',
+            'CXX': 'g++',
+            'CONFIGURE_FLAGS': '--with-malloc-conf=hpa:true,'
+                'experimental_hpa_central_pool:true',
+            'EXTRA_CFLAGS': '-Werror -Wno-array-bounds'
+        },
+    ]
+    if arch == AMD64:
+        hpa_pool_entries.append({
+            'CC': 'gcc',
+            'CXX': 'g++',
+            'CONFIGURE_FLAGS': '--with-malloc-conf=hpa:true,'
+                'experimental_hpa_central_pool:true,'
+                'experimental_hpa_central_dirty_max:67108864',
+            'EXTRA_CFLAGS': '-Werror -Wno-array-bounds'
+        })
+
     if arch == AMD64:
         for entry in manual_entries:
             job += "          - env:\n"
@@ -399,6 +421,14 @@ def generate_linux_job(arch):
                     job += f"              {key}: {value}\n"
 
     for entry in infallible_new_entries:
+        job += "          - env:\n"
+        for key, value in entry.items():
+            if ' ' in str(value):
+                job += f'              {key}: "{value}"\n'
+            else:
+                job += f"              {key}: {value}\n"
+
+    for entry in hpa_pool_entries:
         job += "          - env:\n"
         for key, value in entry.items():
             if ' ' in str(value):
@@ -461,8 +491,8 @@ def generate_linux_job(arch):
         EXTRA_CFLAGS: ${{{{ matrix.env.EXTRA_CFLAGS }}}}
         SDT_BACKEND: ${{{{ matrix.env.SDT_BACKEND }}}}
       run: |
-        # Verify the script generates the same output
-        ./scripts/gen_gh_actions.py > gh_actions_script.yml
+        # Verify the checked-in workflow matches the generator output
+        ./scripts/gen_gh_actions.py linux | diff -u .github/workflows/linux-ci.yml -
 
         # Run autoconf
         autoconf
